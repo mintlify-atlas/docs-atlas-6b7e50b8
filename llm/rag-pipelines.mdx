@@ -1,0 +1,237 @@
+---
+title: "Build a real-time RAG pipeline with Pathway"
+description: "Build a live RAG pipeline in Pathway that updates as documents change, using DocumentStore and BaseRAGQuestionAnswerer or AdaptiveRAGQuestionAnswerer."
+---
+
+Pathway's LLM xpack makes it straightforward to build a RAG (Retrieval-Augmented Generation) pipeline that answers questions against a continuously updated document corpus. Because Pathway processes static files and live streams the same way, your pipeline automatically re-indexes documents whenever they change — no manual refresh required.
+
+This page walks through building a complete RAG pipeline from raw files to a running HTTP question-answering server, then explains the two RAG strategies the xpack provides.
+
+## Prerequisites
+
+Install the LLM xpack and set your OpenAI API key:
+
+```bash
+pip install "pathway[xpack-llm]" python-dotenv
+```
+
+```bash
+# .env
+OPENAI_API_KEY="sk-..."
+```
+
+## Full pipeline walkthrough
+
+<Steps>
+  <Step title="Install dependencies and import modules">
+    Import Pathway and the xpack components you need for the pipeline.
+
+    ```python
+    import os
+    import pathway as pw
+    from dotenv import load_dotenv
+    from pathway.stdlib.indexing.nearest_neighbors import BruteForceKnnFactory
+    from pathway.xpacks.llm import llms
+    from pathway.xpacks.llm.document_store import DocumentStore
+    from pathway.xpacks.llm.embedders import OpenAIEmbedder
+    from pathway.xpacks.llm.parsers import UnstructuredParser
+    from pathway.xpacks.llm.splitters import TokenCountSplitter
+    from pathway.xpacks.llm.question_answering import BaseRAGQuestionAnswerer
+    from pathway.xpacks.llm.vector_store import VectorStoreServer
+
+    load_dotenv()
+    ```
+  </Step>
+
+  <Step title="Read documents">
+    Connect to your document directory using a Pathway connector. The `format="binary"` and `with_metadata=True` settings are required by `DocumentStore`.
+
+    ```python
+    documents = pw.io.fs.read(
+        "./data/",
+        format="binary",
+        with_metadata=True,
+    )
+    ```
+
+    Pathway watches this directory for additions, deletions, and modifications. Any change triggers an incremental re-index automatically.
+
+    <Note>
+      You can use any Pathway connector here — S3, Google Drive, SharePoint, Kafka, or HTTP. See the [connectors overview](/connecting/connectors-overview) for a complete list.
+    </Note>
+  </Step>
+
+  <Step title="Configure a parser">
+    `UnstructuredParser` converts raw binary files into lists of `(text, metadata)` tuples. The `chunking_mode` controls how the document is divided: `"by_title"` groups content by section headings, which produces semantically coherent chunks.
+
+    ```python
+    parser = UnstructuredParser(
+        chunking_mode="by_title",
+        chunking_kwargs={
+            "max_characters": 3000,
+            "new_after_n_chars": 2000,
+        },
+    )
+    ```
+
+    For PDFs with tables and images, use `DoclingParser` instead. See [parsers, splitters, and embedders](/llm/embedders-parsers-splitters) for all available options.
+  </Step>
+
+  <Step title="Configure a splitter and embedder">
+    `TokenCountSplitter` ensures each chunk fits within the token budget of your embedding model. `OpenAIEmbedder` converts text chunks into vectors using OpenAI's embedding API.
+
+    ```python
+    text_splitter = TokenCountSplitter(
+        min_tokens=100,
+        max_tokens=500,
+        encoding_name="cl100k_base",
+    )
+
+    embedder = OpenAIEmbedder(
+        api_key=os.environ["OPENAI_API_KEY"],
+    )
+    ```
+  </Step>
+
+  <Step title="Build the document index">
+    `DocumentStore` (or the convenience subclass `VectorStoreServer`) wires together parsing, splitting, embedding, and indexing. `BruteForceKnnFactory` performs exact nearest-neighbor search — suitable for up to a few thousand documents. For larger corpora, use `UsearchKnnFactory` or `HybridIndexFactory`.
+
+    ```python
+    vector_server = VectorStoreServer(
+        documents,
+        embedder=embedder,
+        splitter=text_splitter,
+        parser=parser,
+    )
+    ```
+
+    `VectorStoreServer` is a thin subclass of `DocumentStore` that uses `DefaultKnnFactory`. Both expose `retrieve_query` for programmatic access and an HTTP REST endpoint.
+  </Step>
+
+  <Step title="Choose an LLM chat model">
+    Instantiate `OpenAIChat` as the generation component. All parameters except `model` can be overridden per-call.
+
+    ```python
+    chat = llms.OpenAIChat(
+        model="gpt-4o-mini",
+        api_key=os.environ["OPENAI_API_KEY"],
+        retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(max_retries=6),
+        cache_strategy=pw.udfs.DefaultCache(),
+        temperature=0.05,
+    )
+    ```
+
+    To use a different provider, swap `OpenAIChat` for `LiteLLMChat`:
+
+    ```python
+    chat = llms.LiteLLMChat(
+        model="gemini/gemini-pro",
+        api_key=os.environ["GEMINI_API_KEY"],
+    )
+    ```
+  </Step>
+
+  <Step title="Assemble the RAG and start the server">
+    `BaseRAGQuestionAnswerer` connects the vector index and the LLM. Call `build_server` to add HTTP connectors, then `run_server` to start Pathway and the HTTP listener.
+
+    ```python
+    rag = BaseRAGQuestionAnswerer(
+        llm=chat,
+        indexer=vector_server,
+        search_topk=6,
+    )
+
+    rag.build_server(host="0.0.0.0", port=8000)
+    rag.run_server()
+    ```
+
+    Send a question:
+
+    ```bash
+    curl -X POST http://localhost:8000/v1/pw_ai_query \
+         -H "Content-Type: application/json" \
+         -d '{"prompt": "What are the key features of Pathway?"}'
+    ```
+
+    The response JSON contains a `"response"` key with the generated answer.
+  </Step>
+</Steps>
+
+## Adaptive RAG
+
+`AdaptiveRAGQuestionAnswerer` extends `BaseRAGQuestionAnswerer` with a progressive context strategy. Instead of always sending `search_topk` documents to the LLM, it starts with a small number (`n_starting_documents`) and doubles the context window on each attempt until the LLM finds an answer or `max_iterations` is reached.
+
+```python
+from pathway.xpacks.llm.question_answering import AdaptiveRAGQuestionAnswerer
+
+rag = AdaptiveRAGQuestionAnswerer(
+    llm=chat,
+    indexer=vector_server,
+    n_starting_documents=2,
+    factor=2,
+    max_iterations=4,
+)
+
+rag.build_server(host="0.0.0.0", port=8000)
+rag.run_server()
+```
+
+The API is identical to `BaseRAGQuestionAnswerer`. Use the same `/v1/pw_ai_query` endpoint.
+
+<Tip>
+  Adaptive RAG can significantly reduce LLM token usage on questions that are answered by a small number of documents. If your query mix is diverse, this strategy often finds an answer in the first iteration using just 2 documents, while falling back to more context only when needed.
+</Tip>
+
+## VectorStoreServer vs DocumentStore
+
+`VectorStoreServer` is a convenience wrapper around `DocumentStore` for the common case of vector similarity search. The constructor signature is slightly different:
+
+| | `VectorStoreServer` | `DocumentStore` |
+|---|---|---|
+| Embedder | `embedder=` (required) | Passed inside `retriever_factory=` |
+| Retriever | `DefaultKnnFactory` (automatic) | `retriever_factory=` (required) |
+| Use with RAG | Yes | Yes |
+| REST server | `run_server(host, port)` | Use `DocumentStoreServer` |
+
+Use `DocumentStore` directly when you need a non-default retriever (BM25, hybrid, UsearchKnn) or want to serve the index with `DocumentStoreServer` rather than the built-in REST endpoint.
+
+## Adding rerankers
+
+Pass a reranker to `BaseRAGQuestionAnswerer` to apply a second-stage relevance filter after vector retrieval:
+
+```python
+from pathway.xpacks.llm.rerankers import CrossEncoderReranker
+
+reranker = CrossEncoderReranker(
+    model_name="cross-encoder/ms-marco-MiniLM-L-6-v2",
+)
+
+rag = BaseRAGQuestionAnswerer(
+    llm=chat,
+    indexer=vector_server,
+    search_topk=20,   # retrieve more candidates...
+    reranker=reranker,
+    rerank_topk=5,    # ...then keep only the top 5
+)
+```
+
+See [embedders, parsers, and splitters](/llm/embedders-parsers-splitters) for all available reranker types.
+
+## Custom prompt templates
+
+Both RAG classes accept a `prompt_template` argument as a string with `{context}` and `{query}` placeholders, or as a callable:
+
+```python
+prompt_template = (
+    "You are a helpful assistant. Use only the provided context to answer.\n\n"
+    "Context:\n{context}\n\n"
+    "Question: {query}\n\n"
+    "Answer:"
+)
+
+rag = BaseRAGQuestionAnswerer(
+    llm=chat,
+    indexer=vector_server,
+    prompt_template=prompt_template,
+)
+```

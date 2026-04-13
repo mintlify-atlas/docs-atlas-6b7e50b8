@@ -1,0 +1,342 @@
+---
+title: "Pathway connectors: 350+ data source integrations"
+description: "Connect Pathway to external data sources and sinks using built-in connectors for Kafka, CSV, HTTP, databases, cloud storage, and Airbyte's 300+ source catalog."
+---
+
+Pathway ships with connectors for every tier of the modern data stack. Each connector is a first-class part of the pipeline: it produces or consumes a Pathway `Table`, participates in incremental computation, and — in streaming mode — keeps the table live as new data arrives. Input connectors read from external systems; output connectors write results back out. Most connectors support both streaming and static mode, so the same pipeline code runs against live streams in production and against fixture files in tests.
+
+## Connector categories
+
+<CardGroup cols={2}>
+  <Card title="File system" icon="folder-open" href="/connecting/connectors-overview#file-system">
+    CSV, JSON Lines, plain text, and binary files on local disk or mounted network paths. Pathway tracks file additions, modifications, and deletions and reflects changes in the table automatically.
+  </Card>
+  <Card title="Kafka, Redpanda, and Pub/Sub" icon="bolt" href="/connecting/connectors-overview#kafka-redpanda-and-pubsub">
+    High-throughput message queues. The Kafka connector works without modification against Redpanda and any Kafka-compatible broker. Google Pub/Sub is available as a separate output connector.
+  </Card>
+  <Card title="Databases" icon="database" href="/connecting/connectors-overview#databases">
+    PostgreSQL (via WAL replication), MySQL, MongoDB, MS SQL Server, SQLite, and BigQuery. Debezium-based CDC is also supported for PostgreSQL and MongoDB.
+  </Card>
+  <Card title="Cloud storage" icon="cloud" href="/connecting/connectors-overview#cloud-storage">
+    Amazon S3, MinIO, Digital Ocean Spaces, Wasabi, and Google Drive. Files are read in modification-time order; new objects are picked up automatically in streaming mode.
+  </Card>
+  <Card title="HTTP / REST" icon="globe" href="/connecting/connectors-overview#http-and-rest">
+    Ingest from HTTP streaming endpoints or expose a REST API that Pathway processes in real time. The `rest_connector` spins up a lightweight aiohttp server.
+  </Card>
+  <Card title="Airbyte (300+ sources)" icon="plug" href="/connecting/connectors-overview#airbyte">
+    The `pw.io.airbyte` connector integrates with the Airbyte ecosystem, giving access to over 300 pre-built source connectors — from Salesforce and HubSpot to GitHub and Stripe.
+  </Card>
+</CardGroup>
+
+## Input connectors
+
+### File system
+
+The CSV connector reads delimiter-separated files from a file path, folder, or glob pattern. In streaming mode it monitors the target location and picks up new or modified files automatically. In static mode it ingests everything in one batch.
+
+```python
+import pathway as pw
+
+class SalesSchema(pw.Schema):
+    order_id: str = pw.column_definition(primary_key=True)
+    amount: float
+    region: str
+
+# Streaming: watch the folder for new CSV files
+table = pw.io.csv.read(
+    "./data/sales/",
+    schema=SalesSchema,
+    mode="streaming",
+    autocommit_duration_ms=1000,
+)
+
+# Static: read all files once
+table_static = pw.io.csv.read(
+    "./data/sales/",
+    schema=SalesSchema,
+    mode="static",
+)
+```
+
+JSON Lines, plain text, and binary formats use the same folder-watch pattern:
+
+```python
+# JSON Lines
+events = pw.io.jsonlines.read("./events/", schema=EventSchema, mode="streaming")
+
+# Plain text — one row per file line
+lines = pw.io.plaintext.read("./logs/", mode="streaming")
+
+# Binary — raw bytes in a single "data" column
+blobs = pw.io.fs.read("./uploads/", format="binary", mode="streaming")
+```
+
+### Kafka, Redpanda, and Pub/Sub
+
+The Kafka connector uses `librdkafka` settings passed as a plain dictionary, so any option from the [librdkafka configuration reference](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md) is available.
+
+```python
+import pathway as pw
+
+class OrderSchema(pw.Schema):
+    order_id: str
+    product: str
+    quantity: int
+
+table = pw.io.kafka.read(
+    rdkafka_settings={
+        "bootstrap.servers": "kafka:9092",
+        "security.protocol": "plaintext",
+        "group.id": "pathway-orders",
+        "session.timeout.ms": "6000",
+    },
+    topic="orders",
+    schema=OrderSchema,
+    format="json",
+    autocommit_duration_ms=1500,
+)
+```
+
+Redpanda uses the same connector — only the `bootstrap.servers` address differs:
+
+```python
+table = pw.io.kafka.read(
+    rdkafka_settings={"bootstrap.servers": "redpanda:9092", "group.id": "pw"},
+    topic="orders",
+    schema=OrderSchema,
+    format="json",
+)
+```
+
+### Databases
+
+PostgreSQL is supported via logical replication (WAL reading), so Pathway receives every `INSERT`, `UPDATE`, and `DELETE` as a real-time event:
+
+```python
+import pathway as pw
+
+class UsersSchema(pw.Schema):
+    id: int = pw.column_definition(primary_key=True)
+    name: str
+    email: str
+
+table = pw.io.postgres.read(
+    postgres_settings={
+        "host": "localhost",
+        "port": 5432,
+        "dbname": "mydb",
+        "user": "replicator",
+        "password": "secret",
+    },
+    table_name="users",
+    schema=UsersSchema,
+)
+```
+
+Other database connectors follow the same pattern: `pw.io.mongodb.read`, `pw.io.mssql.read`, `pw.io.sqlite.read`.
+
+### Cloud storage
+
+Amazon S3 reads objects from a bucket. New objects are discovered automatically in streaming mode:
+
+```python
+import pathway as pw
+from pathway.io.s3 import AwsS3Settings
+
+s3_settings = pw.io.s3.AwsS3Settings(
+    bucket_name="my-bucket",
+    access_key="AKIA...",
+    secret_access_key="...",
+    region="us-east-1",
+)
+
+table = pw.io.s3.read(
+    s3_settings,
+    path="data/events/",
+    format="json",
+    schema=EventSchema,
+    mode="streaming",
+)
+```
+
+MinIO uses the same API with an explicit `endpoint` override in `AwsS3Settings`.
+
+### HTTP and REST
+
+Read from an HTTP streaming endpoint:
+
+```python
+import pathway as pw
+
+class PriceSchema(pw.Schema):
+    symbol: str
+    price: float
+    timestamp: str
+
+feed = pw.io.http.read(
+    "https://stream.example.com/prices",
+    schema=PriceSchema,
+    format="json",
+    autocommit_duration_ms=500,
+)
+```
+
+Expose a REST endpoint that Pathway processes in real time using `rest_connector`:
+
+```python
+import pathway as pw
+
+webserver = pw.io.http.PathwayWebserver(host="0.0.0.0", port=8080)
+
+class QuerySchema(pw.Schema):
+    query: str
+
+queries, response_writer = pw.io.http.rest_connector(
+    webserver=webserver,
+    schema=QuerySchema,
+    autocommit_duration_ms=50,
+    delete_completed_queries=True,
+)
+```
+
+### Airbyte
+
+The Airbyte connector wraps any Airbyte source and delivers its records as a Pathway table. Install the connector alongside the Airbyte source image you need:
+
+```python
+import pathway as pw
+
+table = pw.io.airbyte.read(
+    source_config={
+        "streams": ["contacts", "deals"],
+        "sourceType": "hubspot",
+        "credentials": {
+            "credentials_title": "OAuth Credentials",
+            "access_token": "...",
+        },
+    },
+    streams=["contacts"],
+    enforce_method="xcom",
+    execution_type="local",
+)
+```
+
+## Output connectors
+
+Output connectors write the results of Pathway computations to external systems. In streaming mode they emit a change stream — each message carries a `diff` flag (`+1` for additions, `-1` for retractions) and a logical `time` counter.
+
+```python
+# Write to a CSV file
+pw.io.csv.write(results, "./output/results.csv")
+
+# Write to Kafka
+pw.io.kafka.write(
+    results,
+    rdkafka_settings={"bootstrap.servers": "kafka:9092"},
+    topic="results",
+    format="json",
+)
+
+# Write to PostgreSQL
+pw.io.postgres.write(
+    results,
+    postgres_settings={
+        "host": "localhost",
+        "dbname": "mydb",
+        "user": "writer",
+        "password": "secret",
+    },
+    table_name="results",
+)
+
+# Write to Elasticsearch
+pw.io.elasticsearch.write(
+    results,
+    elasticsearch_settings={"host": "http://localhost:9200"},
+    index_name="pathway-results",
+)
+
+# Write to BigQuery
+pw.io.bigquery.write(
+    results,
+    project_id="my-gcp-project",
+    dataset_id="analytics",
+    table_id="pathway_output",
+)
+```
+
+Other available output connectors: `pw.io.mysql.write`, `pw.io.mongodb.write`, `pw.io.mssql.write`, `pw.io.dynamodb.write`, `pw.io.milvus.write`, `pw.io.questdb.write`, `pw.io.logstash.write`, `pw.io.slack.write`, `pw.io.pubsub.write`, `pw.io.nats.write`.
+
+## Custom Python connectors
+
+When no built-in connector fits, implement a custom one using `pw.io.python`:
+
+```python
+import pathway as pw
+from pathway.io.python import ConnectorSubject
+
+class MySubject(ConnectorSubject):
+    def run(self):
+        # Push rows into Pathway from any Python source
+        for record in my_external_source():
+            self.next(id=record["id"], value=record["value"])
+
+class MySchema(pw.Schema):
+    id: str
+    value: float
+
+table = pw.io.python.read(MySubject(), schema=MySchema)
+```
+
+## Full connector list
+
+The table below lists every connector available in `pw.io`, grouped by direction and mode.
+
+| Connector | Input (streaming) | Input (static) | Output |
+|---|---|---|---|
+| `pw.io.airbyte` | ✓ | | |
+| `pw.io.bigquery` | | | ✓ |
+| `pw.io.csv` | ✓ | ✓ | ✓ |
+| `pw.io.debezium` | ✓ | | |
+| `pw.io.deltalake` | ✓ | ✓ | ✓ |
+| `pw.io.dynamodb` | | | ✓ |
+| `pw.io.elasticsearch` | | | ✓ |
+| `pw.io.fs` | ✓ | ✓ | ✓ |
+| `pw.io.gdrive` | ✓ | ✓ | |
+| `pw.io.http` | ✓ | | ✓ |
+| `pw.io.iceberg` | ✓ | | ✓ |
+| `pw.io.jsonlines` | ✓ | ✓ | ✓ |
+| `pw.io.kafka` | ✓ | ✓ | ✓ |
+| `pw.io.kinesis` | ✓ | | ✓ |
+| `pw.io.logstash` | | | ✓ |
+| `pw.io.milvus` | | | ✓ |
+| `pw.io.minio` | ✓ | ✓ | |
+| `pw.io.mongodb` | ✓ | | ✓ |
+| `pw.io.mqtt` | ✓ | | ✓ |
+| `pw.io.mssql` | ✓ | | ✓ |
+| `pw.io.mysql` | | | ✓ |
+| `pw.io.nats` | ✓ | | ✓ |
+| `pw.io.plaintext` | ✓ | | |
+| `pw.io.postgres` | ✓ | | ✓ |
+| `pw.io.pubsub` | | | ✓ |
+| `pw.io.python` | ✓ | | ✓ |
+| `pw.io.questdb` | | | ✓ |
+| `pw.io.redpanda` | ✓ | ✓ | ✓ |
+| `pw.io.s3` | ✓ | ✓ | |
+| `pw.io.slack` | | | ✓ |
+| `pw.io.sqlite` | ✓ | | |
+
+<Tip>
+  The `pw.demo` module can generate synthetic streaming data for local development and testing — no external system required.
+</Tip>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Schemas and types" icon="list-check" href="/connecting/schema-and-types">
+    Learn how to define `pw.Schema` classes, annotate columns with types, and control primary keys and defaults.
+  </Card>
+  <Card title="Streaming vs. static mode" icon="arrows-left-right" href="/connecting/streaming-vs-batch">
+    Understand when Pathway runs connectors in continuous streaming mode versus one-shot static mode.
+  </Card>
+</CardGroup>

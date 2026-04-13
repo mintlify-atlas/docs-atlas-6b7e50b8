@@ -1,0 +1,320 @@
+---
+title: "pw.reducers — aggregate functions for groupby"
+description: "Complete reference for Pathway's built-in reducer functions used in groupby().reduce() to compute incremental aggregations over streaming data."
+---
+
+Reducers are the aggregation functions used in the [`.groupby().reduce()`](/api/table#grouping-and-aggregation) pattern. Unlike batch aggregations in Pandas, Pathway reducers are computed **incrementally**: when a row is inserted, updated, or retracted, the engine updates only the affected aggregate values without recomputing from scratch.
+
+All reducers live in the `pw.reducers` module and accept a `ColumnExpression` argument. They are designed to be used exclusively inside a `.reduce()` call — you cannot call a reducer outside of a groupby/reduce context.
+
+```python
+import pathway as pw
+
+t = pw.debug.table_from_markdown('''
+colA | colB
+valA |  -1
+valA |   1
+valA |   2
+valB |   4
+valB |   4
+valB |   7
+''')
+
+result = t.groupby(t.colA).reduce(
+    t.colA,
+    total=pw.reducers.sum(t.colB),
+    n=pw.reducers.count(),
+    min_val=pw.reducers.min(t.colB),
+    max_val=pw.reducers.max(t.colB),
+)
+pw.debug.compute_and_print(result, include_id=False)
+# colA | total | n | min_val | max_val
+# valA |     2 | 3 |      -1 |       2
+# valB |    15 | 3 |       4 |       7
+```
+
+---
+
+## Numeric reducers
+
+### `pw.reducers.sum(col)`
+
+Returns the sum of all values in the group. Supports `int`, `float`, and NumPy arrays (element-wise sum).
+
+For integer columns the sum uses a 64-bit representation and can overflow for very large groups. For float columns, the incremental approach (`strict=False`) is memory-efficient but can accumulate floating-point rounding errors; pass `strict=True` to recompute the sum from scratch each batch at the cost of higher memory usage.
+
+```python
+result = t.groupby(t.colA).reduce(
+    group=t.colA,
+    total=pw.reducers.sum(t.colB),
+)
+```
+
+<ParamField path="arg" type="ColumnExpression[int | float | np.ndarray]" required>
+  The column to sum.
+</ParamField>
+
+<ParamField path="strict" type="bool" default="False">
+  When `True`, the sum is recomputed from all stored values each batch, trading memory for numerical precision.
+</ParamField>
+
+---
+
+### `pw.reducers.avg(col)`
+
+Returns the arithmetic mean of the group values. Implemented as `sum(col) / count()`.
+
+```python
+result = t.groupby(t.colA).reduce(mean=pw.reducers.avg(t.colB))
+# colA  | mean
+# valA  | 0.667
+# valB  | 5.0
+```
+
+---
+
+### `pw.reducers.min(col)` / `pw.reducers.max(col)`
+
+Return the minimum or maximum value in the group, respectively. The type of the result matches the input column type.
+
+```python
+result = t.groupby(t.colA).reduce(
+    lo=pw.reducers.min(t.colB),
+    hi=pw.reducers.max(t.colB),
+)
+```
+
+---
+
+### `pw.reducers.count(*args)`
+
+Returns the number of rows in the group. Can be called with no arguments (counts all rows) or with a column expression (counts non-error rows).
+
+```python
+result = t.groupby(t.colA).reduce(n=pw.reducers.count())
+```
+
+---
+
+### `pw.reducers.count_distinct(*args)`
+
+Returns the number of **distinct** values in the group. Stores all values to track uniqueness.
+
+```python
+result = t.groupby(t.colA).reduce(
+    n_unique=pw.reducers.count_distinct(t.colB)
+)
+```
+
+---
+
+### `pw.reducers.count_distinct_approximate(*args, precision=12)`
+
+Approximates the number of distinct values using the [HyperLogLog](https://en.wikipedia.org/wiki/HyperLogLog) algorithm. Uses less memory than `count_distinct`. Can only be used on append-only tables.
+
+```python
+result = t.groupby(t.colA).reduce(
+    approx_unique=pw.reducers.count_distinct_approximate(t.colB, precision=14)
+)
+```
+
+<ParamField path="precision" type="int" default="12">
+  Number of hash bits used for the index (between 4 and 18). Higher values use more memory but improve accuracy.
+</ParamField>
+
+---
+
+## Pointer reducers
+
+### `pw.reducers.argmin(col, id=pw.this.id)`
+
+Returns the **pointer** (`pw.Pointer`) to the row that has the minimum value in `col`. By default returns the row ID, but you can pass a second argument to return a value from that same row instead.
+
+```python
+result = t.groupby(t.colA).reduce(
+    row_with_min=pw.reducers.argmin(t.colB),       # returns Pointer
+    name_of_min=pw.reducers.argmin(t.colB, t.name), # returns t.name from that row
+)
+```
+
+<ParamField path="arg" type="ColumnExpression" required>
+  The column to minimize.
+</ParamField>
+
+<ParamField path="id" type="ColumnExpression" default="pw.this.id">
+  The value to return from the minimizing row. Defaults to the row pointer.
+</ParamField>
+
+---
+
+### `pw.reducers.argmax(col, id=pw.this.id)`
+
+Returns the pointer (or a value from the same row) for the row that has the **maximum** value in `col`.
+
+```python
+result = t.groupby(t.colA).reduce(
+    top=pw.reducers.argmax(t.score, t.name)  # name of the highest scorer
+)
+```
+
+---
+
+## Boolean and selection reducers
+
+### `pw.reducers.any(col)`
+
+Returns **one** of the values in the group (non-deterministic choice). Consistent across multiple columns when called on several columns in the same `.reduce()` — all `any()` calls in a single `.reduce()` pick values from the same row.
+
+```python
+result = t.groupby(t.colA).reduce(
+    sample_B=pw.reducers.any(t.colB),
+    sample_D=pw.reducers.any(t.colD),
+)
+```
+
+---
+
+### `pw.reducers.unique(col)`
+
+Asserts that all values in the group are identical and returns that value. If any two rows in the group have different values, a runtime error is raised by the engine.
+
+```python
+# Safe: all rows in each group share the same colB value
+result = t.groupby(t.colA).reduce(shared=pw.reducers.unique(t.colB))
+```
+
+---
+
+## Collection reducers
+
+### `pw.reducers.sorted_tuple(col, *, skip_nones=False)`
+
+Returns a sorted `tuple` of all values in the group. Optional `skip_nones=True` excludes `None` entries.
+
+```python
+result = t.groupby(t.colA).reduce(
+    vals=pw.reducers.sorted_tuple(t.colB),
+    clean_vals=pw.reducers.sorted_tuple(t.colB, skip_nones=True),
+)
+# vals      | clean_vals
+# (-1, 1, 2)| (-1, 1, 2)
+# (4, 4, 7) | (4, 4, 7)
+```
+
+<ParamField path="arg" type="ColumnExpression" required>
+  The column to collect.
+</ParamField>
+
+<ParamField path="skip_nones" type="bool" default="False">
+  When `True`, `None` values are excluded from the output tuple.
+</ParamField>
+
+---
+
+### `pw.reducers.tuple(col, *, skip_nones=False)`
+
+Returns an unsorted `tuple` of all values. The order is consistent across multiple `tuple()` calls in the same `.reduce()`, meaning element `i` from one column always comes from the same row as element `i` from another column.
+
+```python
+result = t.groupby(t.colA).reduce(
+    bs=pw.reducers.tuple(t.colB),
+    ds=pw.reducers.tuple(t.colD),
+)
+# bs         | ds
+# (-1, 1, 2) | (4, 7, -3)   # same row order across both columns
+```
+
+---
+
+### `pw.reducers.ndarray(col, *, skip_nones=False)`
+
+Returns a NumPy `ndarray` containing all values in the group. Order is consistent across columns in the same `.reduce()`. Internally calls `np.array()` on the collected tuple.
+
+```python
+import numpy as np
+
+result = t.groupby(t.colA).reduce(arr=pw.reducers.ndarray(t.colB))
+# arr
+# [-1  1  2]
+# [4  4  7]
+```
+
+---
+
+## Time-based reducers
+
+### `pw.reducers.earliest(col)`
+
+Returns the value with the **lowest processing time** in the group — i.e., the first value that arrived. Once set, this value never changes even as new rows arrive.
+
+```python
+t = pw.debug.table_from_markdown('''
+a | b | __time__
+1 | 2 |     2
+1 | 4 |     4
+1 | 1 |     8
+''')
+res = t.groupby(pw.this.a).reduce(first=pw.reducers.earliest(pw.this.b))
+pw.debug.compute_and_print(res, include_id=False)
+# a | first
+# 1 | 2
+```
+
+---
+
+### `pw.reducers.latest(col)`
+
+Returns the value with the **highest processing time** — i.e., the most recently arrived value. Updated every time a newer row arrives.
+
+```python
+res = t.groupby(pw.this.a).reduce(current=pw.reducers.latest(pw.this.b))
+# a | current
+# 1 | 1       (updated as new rows arrive)
+```
+
+---
+
+## Custom stateful reducers
+
+### `pw.reducers.stateful_many(...)`
+
+A low-level hook for building custom stateful reducers that receive entire batches of inputs at once. Accepts a `pw.BaseCustomAccumulator` subclass to define accumulator state and update logic.
+
+---
+
+### `pw.BaseCustomAccumulator`
+
+Base class for implementing custom reducers. Subclass it and implement the abstract methods to define accumulation logic that integrates with Pathway's incremental update engine.
+
+```python
+import pathway as pw
+from typing import Any
+
+class MaxAbsAccumulator(pw.BaseCustomAccumulator):
+    def __init__(self):
+        self.max_abs = 0
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]):
+        acc = cls()
+        acc.add_row(row)
+        return acc
+
+    def add_row(self, row: dict[str, Any]):
+        self.max_abs = max(self.max_abs, abs(row["val"]))
+
+    def remove_row(self, row: dict[str, Any]):
+        # called on retraction; recompute from scratch if needed
+        raise NotImplementedError("not retraction-safe")
+
+    def compute_result(self) -> Any:
+        return self.max_abs
+
+max_abs_reducer = pw.reducers.udf_reducer(MaxAbsAccumulator)
+
+result = t.groupby(t.colA).reduce(
+    max_abs=max_abs_reducer(t.val)
+)
+```
+
+The `udf_reducer` factory wraps your accumulator into a callable that can be used inside `.reduce()`.

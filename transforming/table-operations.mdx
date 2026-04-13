@@ -1,0 +1,219 @@
+---
+title: "Table operations: select, filter, and reshape data"
+description: "Core Pathway Table transformations: select, filter, flatten, rename, with_columns, without, cast, coalesce, if_else, and pw.sql for reshaping streaming data."
+---
+
+Pathway tables are immutable — every transformation returns a new table while the original is unchanged. This design lets the Rust engine track incremental changes automatically: when upstream data arrives or is retracted, only the rows that are actually affected are recomputed. All column references use `pw.this` (referring to the current table) or explicit table-level dot notation.
+
+## Column references and `pw.this`
+
+You can refer to columns in three equivalent ways:
+
+```python
+import pathway as pw
+
+t = pw.debug.table_from_markdown("""
+    colA | colB
+       1 |   10
+       2 |   20
+       3 |   30
+""")
+
+# All three reference the same column
+t.select(t.colA)
+t.select(t["colA"])
+t.select(pw.this.colA)
+```
+
+`pw.this` is useful when you are not inside a named variable (for example, after chaining operations), or when you need to refer to the table being operated on without capturing a reference. `pw.left` and `pw.right` serve the same purpose inside join conditions — see [joins](/transforming/joins).
+
+## Selecting and projecting columns
+
+`.select()` returns a new table with exactly the columns you name. You can rename on the fly by providing keyword arguments.
+
+<CodeGroup>
+
+```python select specific columns
+result = t.select(t.colA, t.colB)
+```
+
+```python rename while selecting
+result = t.select(a=t.colA, doubled=t.colA * 2)
+```
+
+```python select all columns
+result = t.select(*pw.this)
+```
+
+```python compute new column
+result = t.select(*pw.this, total=t.colA + t.colB)
+```
+
+</CodeGroup>
+
+`.with_columns()` is equivalent to selecting all existing columns and appending or overwriting named ones — useful when you want to add a column without listing every existing column:
+
+```python
+result = t.with_columns(total=pw.this.colA + pw.this.colB)
+```
+
+## Renaming columns
+
+`.rename()` renames one or more columns without changing the table schema in any other way:
+
+```python
+renamed = t.rename(a=t.colA, b=t.colB)
+```
+
+## Removing columns
+
+`.without()` drops the listed columns and keeps the rest:
+
+```python
+result = t.without(t.colA)
+```
+
+## Filtering rows
+
+`.filter()` keeps only rows where the predicate evaluates to `True`. The predicate is a Pathway column expression — use `&`, `|`, and `~` instead of `and`, `or`, and `not`:
+
+<CodeGroup>
+
+```python simple comparison
+result = t.filter(pw.this.colA > 1)
+```
+
+```python compound condition
+result = t.filter((pw.this.colA > 1) & (pw.this.colB < 25))
+```
+
+```python negate a boolean column
+result = t.filter(~pw.this.is_deleted)
+```
+
+</CodeGroup>
+
+## Flattening a column
+
+`.flatten()` expands a column that contains iterables or JSON arrays into separate rows. One output row is produced for each element in the collection:
+
+```python
+t = pw.debug.table_from_markdown("""
+    user  | tags
+    Alice | ["python", "rust"]
+    Bob   | ["kafka", "python"]
+""")
+
+# Each tag becomes its own row
+result = t.flatten(t.tags)
+```
+
+<Note>
+  When a row is flattened into multiple rows, Pathway assigns a new auto-generated ID to each. The original row ID is not preserved.
+</Note>
+
+## Handling missing values with `pw.coalesce`
+
+`pw.coalesce` returns the first non-`None` value from a list of column expressions. It is the standard way to provide fallback values for optional columns:
+
+```python
+# Use colA if set, fall back to colB, then to the literal 0
+result = t.select(value=pw.coalesce(pw.this.colA, pw.this.colB, 0))
+```
+
+## Conditional expressions with `pw.if_else`
+
+`pw.if_else` evaluates a boolean expression and returns one of two values. All three arguments are column expressions:
+
+```python
+result = t.select(
+    label=pw.if_else(pw.this.colA > 10, "large", "small")
+)
+```
+
+## Casting column types
+
+`.cast()` converts column values to a target type. Use it to coerce string timestamps to `datetime`, integer flags to `bool`, and so on:
+
+```python
+import datetime
+
+result = t.select(
+    as_float=pw.cast(float, pw.this.colA),
+    as_str=pw.cast(str, pw.this.colB),
+)
+```
+
+## Arithmetic and comparison operators
+
+Column expressions support the full set of Python arithmetic, comparison, and boolean operators:
+
+| Category | Operators | Example |
+|---|---|---|
+| Arithmetic | `+`, `-`, `*`, `/`, `//`, `%`, `**` | `t.select(v=t.colA + t.colB)` |
+| Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` | `t.filter(t.colA >= t.colB)` |
+| Boolean | `&`, `\|`, `~`, `^` | `t.filter(t.flagA & ~t.flagB)` |
+
+## Union and concatenation
+
+Two tables with identical schemas can be merged:
+
+```python
+# Union — rows must have the same ID space
+combined = t1 + t2
+
+# Concatenation — assigns new IDs to all rows
+reindexed = pw.Table.concat_reindex(t1, t2)
+```
+
+## Updating cell values
+
+`.update_cells()` (aliased as `<<`) overlays a second table on top of the first. Rows in the second table whose IDs match rows in the first replace the corresponding cells:
+
+```python
+updated = t.update_cells(t_new)
+# or equivalently:
+updated = t << t_new
+```
+
+## Querying with SQL
+
+`pw.sql()` lets you use SQL syntax against one or more Pathway tables. The tables are referenced by name inside the query string:
+
+```python
+result = pw.sql(
+    "SELECT colA, colA + colB AS total FROM my_table WHERE colA > 1",
+    my_table=t,
+)
+```
+
+`pw.sql` supports `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `JOIN`, and window aggregations. The result is a standard Pathway table that participates in the incremental dataflow graph like any other table. See the [SQL API reference](https://pathway.com/developers/api-docs/sql-api) for the full list of supported clauses.
+
+## Applying Python functions to columns
+
+`pw.apply` calls a plain Python function on each row:
+
+```python
+result = t.select(
+    length=pw.apply(len, pw.this.name)
+)
+```
+
+For more powerful use cases — async calls, caching, batch evaluation — see [user-defined functions](/transforming/user-defined-functions).
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Joins" icon="merge" href="/transforming/joins">
+    Combine two tables with inner, left, outer, interval, and asof joins
+  </Card>
+  <Card title="Groupby and reduce" icon="layer-group" href="/transforming/groupby-reduce">
+    Aggregate rows with sum, count, min, max, argmin, and custom reducers
+  </Card>
+  <Card title="Temporal windows" icon="clock" href="/transforming/temporal-windows">
+    Sliding, tumbling, and session windows over time-series data
+  </Card>
+  <Card title="User-defined functions" icon="code" href="/transforming/user-defined-functions">
+    Write Python UDFs, async UDFs, and batch transformers
+  </Card>
+</CardGroup>

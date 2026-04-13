@@ -1,0 +1,243 @@
+---
+title: "Document parsers and text splitters in the LLM xpack"
+description: "Reference for Pathway's document parsers (UnstructuredParser, Utf8Parser) and text splitters (TokenCountSplitter, RecursiveSplitter) for RAG data pipelines."
+---
+
+Parsers and splitters are the first two stages of any Pathway RAG pipeline. A **parser** converts raw bytes (a PDF, Word document, HTML page, etc.) into a list of `(text, metadata)` tuples. A **splitter** then breaks each text string into smaller chunks that fit within an LLM's context window, propagating metadata to every chunk. Both are Pathway UDFs that operate column-by-column and produce lists; use `.flatten()` to expand each list into individual rows.
+
+```python
+import pathway as pw
+from pathway.xpacks.llm import parsers, splitters
+
+# Read raw documents from S3
+docs = pw.io.s3.read("s3://my-bucket/docs/", format="binary", with_metadata=True)
+
+# Parse PDFs and other formats via Unstructured
+parser = parsers.UnstructuredParser(chunking_mode="single")
+parsed = docs.select(chunks=parser(pw.this.data))
+
+# Flatten list-of-tuples into individual rows
+parsed = parsed.flatten(pw.this.chunks)
+parsed = parsed.select(text=pw.this.chunks[0], metadata=pw.this.chunks[1])
+
+# Split long passages into token-bounded chunks
+splitter = splitters.TokenCountSplitter(min_tokens=100, max_tokens=400)
+split = parsed.select(chunks=splitter(pw.this.text))
+split = split.flatten(pw.this.chunks)
+```
+
+---
+
+## Parsers
+
+### UnstructuredParser
+
+Uses the [Unstructured](https://unstructured.io/) library to parse over 30 file types including PDF, DOCX, PPTX, HTML, Markdown, EML, and images (with optional OCR).
+
+<Note>
+  Requires the `xpack-llm-docs` extra: `pip install pathway[xpack-llm-docs]`.
+</Note>
+
+```python
+from pathway.xpacks.llm import parsers
+
+# Parse each document as one text string
+parser = parsers.UnstructuredParser(chunking_mode="single")
+
+# Preserve page boundaries
+parser = parsers.UnstructuredParser(chunking_mode="paged")
+
+# Return individual Unstructured elements (paragraphs, titles, tables…)
+parser = parsers.UnstructuredParser(chunking_mode="elements")
+
+# Chunk with Unstructured's default strategy
+parser = parsers.UnstructuredParser(chunking_mode="basic")
+
+# Chunk while preserving section boundaries
+parser = parsers.UnstructuredParser(chunking_mode="by_title")
+```
+
+Each mode returns `list[tuple[str, dict]]`. The metadata dict contains keys such as `page_number`, `filename`, `category`, `languages`, and `links` depending on the source file type.
+
+#### Constructor parameters
+
+<ParamField path="chunking_mode" type="str" default="single">
+  Controls how the document is divided:
+
+  - `"single"` — entire document as one string
+  - `"paged"` — one string per page
+  - `"elements"` — one entry per Unstructured element (paragraph, title, table, etc.)
+  - `"basic"` — Unstructured's default chunking strategy
+  - `"by_title"` — like `"basic"` but chunks respect section boundaries
+</ParamField>
+
+<ParamField path="partition_kwargs" type="dict" default="{}">
+  Extra keyword arguments forwarded to `unstructured.partition.auto.partition`. Examples: `strategy="hi_res"`, `languages=["eng"]`.
+</ParamField>
+
+<ParamField path="post_processors" type="list[Callable]">
+  List of callables applied to every extracted text string after parsing. Useful for cleaning whitespace, removing headers, etc.
+</ParamField>
+
+<ParamField path="chunking_kwargs" type="dict" default="{}">
+  Extra keyword arguments forwarded to Unstructured's `chunk_elements` or `chunk_by_title` function. Examples: `max_characters=1500`, `overlap=200`.
+</ParamField>
+
+<ParamField path="cache_strategy" type="CacheStrategy">
+  Caching policy. When set, identical byte inputs return cached parse results.
+</ParamField>
+
+---
+
+### Utf8Parser
+
+Decodes raw bytes as UTF-8 text and wraps the result in a single-element list. Use this as a lightweight parser for plain-text sources.
+
+```python
+from pathway.xpacks.llm import parsers
+
+parser = parsers.Utf8Parser()
+parsed = docs.select(chunks=parser(pw.this.data))
+```
+
+Returns `[( decoded_text, {} )]` — one tuple with empty metadata. If the input is already a `str`, it is returned unchanged.
+
+---
+
+## Splitters
+
+### TokenCountSplitter
+
+Splits a text string into chunks whose token count falls between `min_tokens` and `max_tokens`. It uses the `tiktoken` library for tokenization and attempts to break at punctuation boundaries (`"."`, `"?"`, `"!"`, `"\n"`) to produce more natural chunk boundaries.
+
+```python
+from pathway.xpacks.llm import splitters
+
+splitter = splitters.TokenCountSplitter(
+    min_tokens=50,
+    max_tokens=500,
+    encoding_name="cl100k_base",
+)
+
+# Apply to a text column
+split = table.select(chunks=splitter(pw.this.text))
+
+# Or apply to (text, metadata) tuples from a parser
+split = parsed.select(chunks=splitter(pw.this.text_and_metadata_tuple))
+```
+
+#### Constructor parameters
+
+<ParamField path="min_tokens" type="int" default="50">
+  Minimum number of tokens per chunk. The splitter stops extending a chunk at a punctuation mark when the chunk has at least this many tokens.
+</ParamField>
+
+<ParamField path="max_tokens" type="int" default="500">
+  Maximum number of tokens per chunk. Chunks never exceed this limit.
+</ParamField>
+
+<ParamField path="encoding_name" type="str" default="cl100k_base">
+  Name of the `tiktoken` encoding to use for counting tokens. `"cl100k_base"` is used by GPT-4 and GPT-3.5-turbo. See [tiktoken documentation](https://cookbook.openai.com/examples/how_to_count_tokens_with_tiktoken) for available encodings.
+</ParamField>
+
+All parameters can be overridden per call:
+
+```python
+split = table.select(
+    chunks=splitter(pw.this.text, max_tokens=200, encoding_name="p50k_base")
+)
+```
+
+#### Output format
+
+Returns `list[tuple[str, dict]]`. Each tuple is `(chunk_text, metadata)`. Metadata from the input is propagated unchanged to all chunks derived from the same source text.
+
+---
+
+### RecursiveSplitter
+
+A wrapper around `langchain_text_splitters.RecursiveCharacterTextSplitter`. Splits text using a priority list of separators (`"\n\n"`, `"\n"`, `" "`, `""`), recursively trying finer separators until chunks satisfy `chunk_size`. Length can be measured in characters or tokens.
+
+```python
+from pathway.xpacks.llm import splitters
+
+# Character-based splitting
+splitter = splitters.RecursiveSplitter(chunk_size=1000, chunk_overlap=100)
+
+# Token-based splitting with tiktoken
+splitter = splitters.RecursiveSplitter(
+    chunk_size=512,
+    chunk_overlap=64,
+    encoding_name="cl100k_base",
+)
+
+# Token-based with a HuggingFace tokenizer
+from transformers import AutoTokenizer
+tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
+splitter = splitters.RecursiveSplitter(chunk_size=128, hf_tokenizer=tokenizer)
+```
+
+#### Constructor parameters
+
+<ParamField path="chunk_size" type="int" default="500">
+  Maximum chunk size in characters (default) or tokens when a tokenizer is provided.
+</ParamField>
+
+<ParamField path="chunk_overlap" type="int" default="0">
+  Number of characters or tokens to overlap between consecutive chunks.
+</ParamField>
+
+<ParamField path="separators" type="list[str]" default='["\n\n", "\n", " ", ""]'>
+  Ordered list of separator strings. The splitter tries each in order.
+</ParamField>
+
+<ParamField path="encoding_name" type="str">
+  `tiktoken` encoding name for token-based splitting.
+</ParamField>
+
+<ParamField path="model_name" type="str">
+  `tiktoken` model name for token-based splitting. Alternative to `encoding_name`.
+</ParamField>
+
+<ParamField path="hf_tokenizer" type="PreTrainedTokenizerBase">
+  HuggingFace tokenizer for token-based splitting. Alternative to `encoding_name`.
+</ParamField>
+
+---
+
+### NullSplitter
+
+Returns the input text unchanged as a single-element list. Useful as a no-op placeholder when a splitter is required by an API but chunking is not needed.
+
+```python
+from pathway.xpacks.llm import splitters
+
+splitter = splitters.NullSplitter()
+# Always returns [(text, metadata)] — no splitting
+```
+
+---
+
+## Pipeline pattern: parse then split
+
+```python
+import pathway as pw
+from pathway.xpacks.llm import parsers, splitters
+
+# Step 1: ingest raw documents
+raw_docs = pw.io.fs.read("./docs/", format="binary", with_metadata=True)
+
+# Step 2: parse bytes into (text, metadata) tuples
+parser = parsers.UnstructuredParser(chunking_mode="single")
+parsed = raw_docs.select(chunks=parser(pw.this.data))
+parsed = parsed.flatten(pw.this.chunks)
+parsed = parsed.select(text=pw.this.chunks[0], metadata=pw.this.chunks[1])
+
+# Step 3: split long texts into token-bounded chunks
+splitter = splitters.TokenCountSplitter(min_tokens=100, max_tokens=400)
+split = parsed.select(chunks=splitter((pw.this.text, pw.this.metadata)))
+split = split.flatten(pw.this.chunks)
+final = split.select(text=pw.this.chunks[0], metadata=pw.this.chunks[1])
+```
+
+`final` is a streaming table of text chunks ready for embedding and indexing. Each row's `metadata` contains the fields populated by the parser (page number, source path, etc.).

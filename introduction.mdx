@@ -1,0 +1,111 @@
+---
+title: "Pathway: Python ETL Framework for Real-Time Data"
+description: "Pathway is a Python ETL framework with a Rust engine for stream processing and LLM pipelines. The same code runs on batch and live streaming data."
+---
+
+Pathway is a Python data processing framework that runs the same pipeline on both static and live data streams. Under the hood, it is powered by a Rust engine based on Differential Dataflow, giving you multithreaded, multiprocess, and distributed performance without touching Rust yourself.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Pathway and build your first real-time pipeline in minutes
+  </Card>
+  <Card title="Core Concepts" icon="book-open" href="/core-concepts">
+    Understand Tables, Schemas, connectors, and incremental computation
+  </Card>
+  <Card title="Connectors" icon="plug" href="/connecting/connectors-overview">
+    Connect to Kafka, PostgreSQL, S3, GDrive, HTTP, and 350+ other sources
+  </Card>
+  <Card title="LLM Pipelines" icon="microchip" href="/llm/overview">
+    Build live RAG pipelines, document stores, and AI workflows
+  </Card>
+</CardGroup>
+
+## What Pathway does
+
+Pathway takes a **dataflow** approach to data processing. You define a computation graph using Python, and the Rust engine executes it incrementally — only recomputing outputs when their inputs change. This works identically whether your data arrives from files on disk or from a live Kafka topic.
+
+<CardGroup cols={3}>
+  <Card title="Stream Processing" icon="wave-pulse" href="/connecting/streaming-vs-batch">
+    Handle Kafka, Redpanda, MQTT, and other event streams with low-latency incremental updates
+  </Card>
+  <Card title="Data Transformation" icon="shuffle" href="/transforming/table-operations">
+    Joins, groupby, temporal windows, SQL, and custom Python UDFs on live tables
+  </Card>
+  <Card title="AI & RAG" icon="brain" href="/llm/rag-pipelines">
+    Build retrieval-augmented generation pipelines that stay current as your documents change
+  </Card>
+</CardGroup>
+
+## Get started
+
+<Steps>
+  <Step title="Install Pathway">
+    Pathway requires Python 3.10 or above and runs on Linux and macOS.
+
+    ```bash
+    pip install -U pathway
+    ```
+
+    For LLM and RAG features, install the xpack extras:
+
+    ```bash
+    pip install "pathway[xpack-llm]"
+    ```
+  </Step>
+  <Step title="Write your first pipeline">
+    Every Pathway program follows the same pattern: read from a source, transform, write to a sink, and call `pw.run()`.
+
+    ```python
+    import pathway as pw
+
+    class InputSchema(pw.Schema):
+        value: int
+
+    input_table = pw.io.csv.read("./input/", schema=InputSchema)
+    filtered = input_table.filter(input_table.value >= 0)
+    result = filtered.reduce(sum_value=pw.reducers.sum(filtered.value))
+
+    pw.io.jsonlines.write(result, "output.jsonl")
+    pw.run()
+    ```
+  </Step>
+  <Step title="Run your pipeline">
+    Execute your script like any Python program. Pathway's monitoring dashboard starts automatically.
+
+    ```bash
+    python main.py
+    ```
+
+    For multithreading, use the `pathway spawn` command:
+
+    ```bash
+    pathway spawn --threads 4 python main.py
+    ```
+  </Step>
+  <Step title="Deploy">
+    Package your pipeline with Docker and deploy anywhere — locally, on cloud VMs, or with Kubernetes.
+
+    See the [Docker deployment guide](/deployment/docker) and [cloud deployment guide](/deployment/cloud).
+  </Step>
+</Steps>
+
+## Why Pathway
+
+<CardGroup cols={2}>
+  <Card title="Batch and streaming unified" icon="arrows-left-right">
+    Write one pipeline that works on CSV files during development and on live Kafka streams in production. No code changes required.
+  </Card>
+  <Card title="Rust engine, Python API" icon="gauge-high">
+    Your Python code is compiled and run by a Rust engine — no GIL, no JVM. Multithreading and multiprocessing are built in.
+  </Card>
+  <Card title="Incremental computation" icon="rotate">
+    Differential Dataflow recomputes only the parts of the pipeline affected by new data, even handling late and out-of-order events.
+  </Card>
+  <Card title="350+ connectors" icon="plug">
+    Connect to Kafka, PostgreSQL, S3, Google Drive, SharePoint, MongoDB, Elasticsearch, and hundreds more via Airbyte.
+  </Card>
+</CardGroup>
+
+<Note>
+  Some features — including advanced connectors (e.g., SharePoint) and exactly-once consistency — require a free license key. [Get your free key here](https://pathway.com/get-license).
+</Note>

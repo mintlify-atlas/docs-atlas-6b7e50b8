@@ -1,0 +1,258 @@
+---
+title: "Pathway DocumentStore: live document indexing"
+description: "DocumentStore indexes documents in real time as they change. Expose it over HTTP with DocumentStoreServer or integrate with LangChain and LlamaIndex retrievers."
+---
+
+`DocumentStore` is the central component for document indexing in Pathway's LLM xpack. It takes one or more source tables from any Pathway connector, applies a parser, a splitter, and an index (vector or keyword), and exposes a `retrieve_query` method for nearest-neighbor retrieval. Because it runs inside a Pathway pipeline, the index updates automatically whenever source documents are added, modified, or deleted.
+
+## Constructor
+
+```python
+from pathway.xpacks.llm.document_store import DocumentStore
+
+store = DocumentStore(
+    docs=documents,                    # pw.Table | Iterable[pw.Table]
+    retriever_factory=retriever_factory,  # AbstractRetrieverFactory
+    parser=parser,                     # optional, defaults to Utf8Parser
+    splitter=splitter,                 # optional, defaults to NullSplitter
+    doc_post_processors=None,          # optional list of (text, meta) -> (text, meta)
+)
+```
+
+| Parameter | Type | Description |
+|---|---|---|
+| `docs` | `pw.Table` or iterable of tables | Source tables with a `data: bytes` column and optionally a `_metadata` column |
+| `retriever_factory` | `AbstractRetrieverFactory` | Factory that builds the index — e.g. `BruteForceKnnFactory`, `UsearchKnnFactory`, `TantivyBM25Factory`, `HybridIndexFactory` |
+| `parser` | callable or `pw.UDF` | Converts raw bytes to `list[tuple[str, dict]]`. Defaults to `Utf8Parser` |
+| `splitter` | callable or `pw.UDF` | Splits text into chunks. Defaults to `NullSplitter` (no splitting) |
+| `doc_post_processors` | list of callables | Each callable receives `(text: str, metadata: dict)` and returns a modified `(text, metadata)` tuple |
+
+## Complete setup example
+
+```python
+import os
+import pathway as pw
+from pathway.stdlib.indexing.nearest_neighbors import BruteForceKnnFactory
+from pathway.xpacks.llm.document_store import DocumentStore
+from pathway.xpacks.llm.embedders import OpenAIEmbedder
+from pathway.xpacks.llm.parsers import UnstructuredParser
+from pathway.xpacks.llm.splitters import TokenCountSplitter
+
+# 1. Source documents — any Pathway connector
+documents = pw.io.fs.read(
+    "./sample_docs",
+    format="binary",
+    with_metadata=True,
+)
+
+# 2. Processing components
+parser = UnstructuredParser(
+    chunking_mode="by_title",
+    chunking_kwargs={"max_characters": 3000, "new_after_n_chars": 2000},
+)
+splitter = TokenCountSplitter(min_tokens=100, max_tokens=500, encoding_name="cl100k_base")
+embedder = OpenAIEmbedder(api_key=os.environ["OPENAI_API_KEY"])
+
+# 3. Build the store
+store = DocumentStore(
+    docs=documents,
+    retriever_factory=BruteForceKnnFactory(embedder=embedder),
+    parser=parser,
+    splitter=splitter,
+)
+```
+
+## Querying the index
+
+### Programmatic retrieval
+
+Call `retrieve_query` with a Pathway table that conforms to `DocumentStore.RetrieveQuerySchema`:
+
+```python
+query_table = pw.debug.table_from_markdown(
+    """
+    query                              | k  | metadata_filter | filepath_globpattern
+    What is retrieval augmented generation? | 3  |                 |
+    """,
+    split_on_whitespace=False,
+)
+
+# or use the predefined schema
+query = pw.io.fs.read(
+    "queries.csv",
+    format="csv",
+    schema=DocumentStore.RetrieveQuerySchema,
+)
+
+results = store.retrieve_query(query)
+```
+
+The result table has a `result` column containing a list of JSON objects. Each object includes `text`, `dist` (distance score), and any metadata from the original document.
+
+### Query fields
+
+| Field | Required | Description |
+|---|---|---|
+| `query` | Yes | The search query string |
+| `k` | Yes | Number of documents to return |
+| `metadata_filter` | No | [JMESPath](https://jmespath.org/) expression to filter by metadata, e.g. `owner=='alice'` |
+| `filepath_globpattern` | No | Glob pattern to restrict search to specific files, e.g. `**/reports/*.pdf` |
+
+### Filtering example
+
+```python
+# return only documents owned by 'alice' from files matching the pattern
+query = pw.io.fs.read(
+    "queries.csv",
+    format="csv",
+    schema=DocumentStore.RetrieveQuerySchema,
+)
+# queries.csv row:
+# "What is the Q3 revenue?",5,"owner=='alice'","**/finance/*"
+results = store.retrieve_query(query)
+```
+
+## Serving over HTTP with DocumentStoreServer
+
+`DocumentStoreServer` wraps `DocumentStore` and exposes it as a REST API:
+
+```python
+from pathway.xpacks.llm.servers import DocumentStoreServer
+
+PATHWAY_PORT = 8765
+
+server = DocumentStoreServer(
+    host="127.0.0.1",
+    port=PATHWAY_PORT,
+    document_store=store,
+)
+server.run(threaded=True, with_cache=False)
+```
+
+Once the server is running, query it with curl:
+
+```bash
+curl -X POST http://localhost:8765/v1/retrieve \
+     -H "Content-Type: application/json" \
+     -d '{
+           "query": "What is Pathway?",
+           "k": 3
+         }'
+```
+
+Other available endpoints:
+
+| Endpoint | Description |
+|---|---|
+| `POST /v1/retrieve` | Similarity search, returns top-k chunks |
+| `POST /v1/inputs` | List indexed files with optional filters |
+| `POST /v1/statistics` | Index statistics (number of files, chunks) |
+
+## Finding documents without retrieval
+
+Use `inputs_query` to list indexed files by metadata or path pattern without similarity search:
+
+```python
+list_query = pw.io.fs.read(
+    "list_query.csv",
+    format="csv",
+    schema=DocumentStore.InputsQuerySchema,
+)
+# InputsQuerySchema columns: metadata_filter, filepath_globpattern, return_status
+files = store.inputs_query(list_query)
+```
+
+## LangChain integration
+
+`DocumentStore` ships a factory method to build from a LangChain splitter. You can also use it as a LangChain retriever via the `DocumentStoreClient`:
+
+<CodeGroup>
+
+```python langchain_splitter.py
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pathway.xpacks.llm.document_store import DocumentStore
+from pathway.stdlib.indexing.nearest_neighbors import BruteForceKnnFactory
+
+lc_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+
+store = DocumentStore.from_langchain_components(
+    docs=documents,
+    retriever_factory=BruteForceKnnFactory(embedder=embedder),
+    splitter=lc_splitter,
+)
+```
+
+```python langchain_retriever.py
+from pathway.xpacks.llm.document_store import DocumentStoreClient
+
+# Connect to a running DocumentStoreServer
+client = DocumentStoreClient(host="127.0.0.1", port=8765)
+
+# Use as a LangChain retriever
+langchain_retriever = client.as_langchain_retriever(search_kwargs={"k": 5})
+
+# In a LangChain chain
+docs = langchain_retriever.get_relevant_documents("What is Pathway?")
+```
+
+</CodeGroup>
+
+## LlamaIndex integration
+
+Build a `DocumentStore` from LlamaIndex `TransformComponent` objects:
+
+<CodeGroup>
+
+```python llamaindex_components.py
+from llama_index.core.node_parser import SentenceSplitter
+from pathway.xpacks.llm.document_store import DocumentStore
+from pathway.stdlib.indexing.nearest_neighbors import BruteForceKnnFactory
+
+li_splitter = SentenceSplitter(chunk_size=512, chunk_overlap=20)
+
+store = DocumentStore.from_llamaindex_components(
+    docs=documents,
+    retriever_factory=BruteForceKnnFactory(embedder=embedder),
+    transformations=[li_splitter],
+)
+```
+
+```python llamaindex_retriever.py
+from pathway.xpacks.llm.document_store import DocumentStoreClient
+
+client = DocumentStoreClient(host="127.0.0.1", port=8765)
+
+# Use as a LlamaIndex retriever
+li_retriever = client.as_llama_index_retriever(similarity_top_k=5)
+
+nodes = li_retriever.retrieve("What is Pathway?")
+```
+
+</CodeGroup>
+
+## Choosing a retriever factory
+
+The retriever factory determines the index type. Swap it to change retrieval strategy without modifying the rest of your pipeline.
+
+| Factory | Search type | Best for |
+|---|---|---|
+| `BruteForceKnnFactory(embedder=...)` | Exact vector KNN | Up to ~10k documents; no approximation error |
+| `UsearchKnnFactory(embedder=...)` | Approximate vector KNN | Large corpora where speed matters |
+| `TantivyBM25Factory()` | BM25 keyword | Exact term matching, no embeddings required |
+| `HybridIndexFactory(...)` | Vector + keyword combined | Best recall when query intent is mixed |
+
+```python
+from pathway.stdlib.indexing import TantivyBM25Factory, HybridIndexFactory
+
+# keyword-only
+store = DocumentStore(
+    docs=documents,
+    retriever_factory=TantivyBM25Factory(),
+    parser=parser,
+    splitter=splitter,
+)
+```
+
+<Note>
+  `DocumentStore` requires the `data` column in the source table to contain raw bytes. Use `format="binary"` in your Pathway connector call and add `with_metadata=True` to make filtering by file metadata available.
+</Note>

@@ -1,0 +1,153 @@
+---
+title: "Deploy Pathway with Docker"
+description: "Containerize and run Pathway pipelines using the official Docker image, custom Dockerfiles, multithreading, and environment-variable configuration."
+---
+
+Pathway is designed to run inside containers. The official `pathwaycom/pathway` image ships with the Rust engine and all required native dependencies pre-installed, so you can go from a Python script to a running container without managing system packages. For projects that already use a standard Python base image, Pathway installs cleanly via `pip` — just target an x86\_64 Linux image running Python 3.10 or later.
+
+<Note>
+  Pathway runs on **Linux and macOS only**. On Windows you must use a Linux VM or Docker Desktop with WSL 2 as the backend.
+</Note>
+
+## Using the official Pathway image
+
+The [official image](https://hub.docker.com/r/pathwaycom/pathway) is the fastest way to get started. It is tagged as `pathwaycom/pathway:latest` on Docker Hub and includes every native dependency the Rust engine needs.
+
+### Dockerfile using the Pathway base image
+
+```dockerfile
+FROM pathwaycom/pathway:latest
+
+WORKDIR /app
+
+# Only needed when your pipeline uses libraries beyond Pathway itself
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+CMD ["python", "./main.py"]
+```
+
+Build and run:
+
+```bash
+docker build -t my-pathway-app .
+docker run -it --rm --name my-pathway-app my-pathway-app
+```
+
+If your pipeline depends only on Pathway, you can omit the `requirements.txt` step entirely — the image already contains Pathway and its dependencies.
+
+### Run a single script without a Dockerfile
+
+For quick iteration on a single file, mount your working directory into the container:
+
+```bash
+docker run -it --rm \
+  -v "$PWD":/app \
+  pathwaycom/pathway:latest \
+  python /app/main.py
+```
+
+## Using a standard Python image
+
+If you prefer a plain Python base image and want to install Pathway via `pip`, use an x86\_64 Linux image with Python 3.10 or later:
+
+```dockerfile
+FROM --platform=linux/x86_64 python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+CMD ["python", "./main.py"]
+```
+
+Your `requirements.txt` must include `pathway`. Build and run with the same commands as before:
+
+```bash
+docker build -t my-pathway-app .
+docker run -it --rm --name my-pathway-app my-pathway-app
+```
+
+## Multithreading and multiprocessing
+
+Pathway's `pathway spawn` CLI command launches your pipeline with multiple threads or processes. Use it as your container's `CMD` instead of calling Python directly.
+
+<Steps>
+  <Step title="Choose a parallelism strategy">
+    Threads share memory and communicate faster. Multiple processes bypass the Python GIL and are better for CPU-heavy Python code (e.g., custom UDFs with heavy NumPy work). The Rust engine itself is already multi-threaded, so start with `--threads` and only add `--processes` if profiling shows GIL contention.
+  </Step>
+  <Step title="Update your CMD">
+    Replace your `CMD` line in the Dockerfile:
+
+    ```dockerfile
+    # Single-threaded (default)
+    CMD ["python", "./main.py"]
+
+    # 4 threads, 1 process
+    CMD ["pathway", "spawn", "--threads", "4", "python", "./main.py"]
+
+    # 2 processes × 3 threads each
+    CMD ["pathway", "spawn", "--processes", "2", "--threads", "3", "python", "./main.py"]
+    ```
+  </Step>
+  <Step title="Build and run">
+    ```bash
+    docker build -t my-pathway-app .
+    docker run -it --rm --name my-pathway-app my-pathway-app
+    ```
+  </Step>
+</Steps>
+
+## Passing configuration via environment variables
+
+Hard-coding credentials or runtime parameters in your image is bad practice. Pass them as environment variables at `docker run` time instead.
+
+```bash
+docker run -it --rm \
+  -e OPENAI_API_KEY="sk-..." \
+  -e PATHWAY_LICENSE_KEY="YOUR-LICENSE-KEY" \
+  -e KAFKA_BOOTSTRAP_SERVERS="broker:9092" \
+  my-pathway-app
+```
+
+Inside your pipeline, read them with `os.environ`:
+
+```python
+import os
+import pathway as pw
+
+api_key = os.environ["OPENAI_API_KEY"]
+```
+
+For larger sets of variables, use `--env-file`:
+
+```bash
+docker run -it --rm --env-file .env my-pathway-app
+```
+
+<Tip>
+  Store secrets in your cloud provider's secret manager (AWS Secrets Manager, GCP Secret Manager, Azure Key Vault) and inject them as environment variables at runtime rather than baking them into the image or `.env` files committed to source control.
+</Tip>
+
+## Exposing ports
+
+If your pipeline serves an HTTP endpoint (for example, a REST API built with `pw.io.http`), expose the port:
+
+```bash
+docker run -it --rm -p 8000:8000 my-pathway-app
+```
+
+And bind to `0.0.0.0` inside your pipeline so the container's network interface accepts external connections:
+
+```python
+pw.io.http.rest_connector(host="0.0.0.0", port=8000, ...)
+```
+
+## Next steps
+
+Once your pipeline runs reliably inside Docker, the next step is deploying it to a cloud environment. See the [cloud deployment guide](/deployment/cloud) for walkthroughs covering GCP Cloud Run, AWS Fargate, Azure Container Instances, and Render.

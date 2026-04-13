@@ -1,0 +1,172 @@
+---
+title: "LLM xpack: AI pipelines with live data in Pathway"
+description: "The Pathway LLM xpack provides LLM wrappers, embedders, parsers, splitters, a document store, RAG question answering, and rerankers for live AI data pipelines."
+---
+
+The LLM xpack (`pathway.xpacks.llm`) is Pathway's all-in-one toolkit for building AI pipelines on live data. It ships LLM chat wrappers, embedding models, document parsers, text splitters, a vector-backed document store, modular RAG question answerers, and rerankers — all as Pathway UDFs that plug directly into your streaming or batch pipelines. Because Pathway treats static files and live streams identically, every RAG or document-indexing pipeline you build stays automatically up to date as your source data changes.
+
+## Installation
+
+Install Pathway with the LLM xpack extras:
+
+```bash
+pip install "pathway[xpack-llm]"
+```
+
+For document parsing with heavier dependencies (Unstructured, Docling, PaddleOCR):
+
+```bash
+pip install "pathway[xpack-llm-docs]"
+```
+
+To install everything at once:
+
+```bash
+pip install "pathway[all]"
+```
+
+## What's included
+
+<CardGroup cols={2}>
+  <Card title="LLM chat wrappers" icon="comments" href="/llm/rag-pipelines">
+    `OpenAIChat`, `LiteLLMChat`, `HFPipelineChat`, and `CohereChat` let you apply any LLM to a Pathway column with a single call. Async by default with configurable retry and caching.
+  </Card>
+  <Card title="RAG pipelines" icon="magnifying-glass" href="/llm/rag-pipelines">
+    `BaseRAGQuestionAnswerer` and `AdaptiveRAGQuestionAnswerer` combine retrieval and generation into a ready-to-run HTTP-served question-answering service.
+  </Card>
+  <Card title="Document store" icon="database" href="/llm/document-store">
+    `DocumentStore` and `DocumentStoreServer` handle parsing, splitting, embedding, and indexing in one object. Exposes a REST API for retrieval and integrates with LangChain and LlamaIndex.
+  </Card>
+  <Card title="Parsers, splitters, embedders" icon="scissors" href="/llm/embedders-parsers-splitters">
+    `UnstructuredParser`, `DoclingParser`, `TokenCountSplitter`, `OpenAIEmbedder`, `LiteLLMEmbedder`, `SentenceTransformerEmbedder`, and rerankers for every stage of the document-processing pipeline.
+  </Card>
+</CardGroup>
+
+## LLM chat wrappers
+
+Each chat wrapper is a Pathway UDF. Instantiate it once, then apply it to any column of prompts.
+
+```python
+import os
+import pathway as pw
+from pathway.xpacks.llm import llms
+
+model = llms.OpenAIChat(
+    model="gpt-4o-mini",
+    api_key=os.environ["OPENAI_API_KEY"],
+)
+
+queries = pw.debug.table_from_markdown(
+    """
+    question
+    What is Pathway?
+    """,
+    split_on_whitespace=False,
+)
+
+responses = queries.select(
+    result=model(llms.prompt_chat_single_qa(pw.this.question))
+)
+```
+
+Use `LiteLLMChat` to reach any provider supported by [LiteLLM](https://docs.litellm.ai/docs/providers) — Azure OpenAI, Gemini, Cohere, Mistral, and more:
+
+```python
+model = llms.LiteLLMChat(
+    model="gemini/gemini-pro",
+    api_key=os.environ["GEMINI_API_KEY"],
+)
+```
+
+All async wrappers accept `capacity`, `retry_strategy`, and `cache_strategy` for production-grade reliability:
+
+```python
+model = llms.OpenAIChat(
+    model="gpt-4o-mini",
+    api_key=os.environ["OPENAI_API_KEY"],
+    capacity=10,
+    retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(
+        max_retries=5, initial_delay=1000, backoff_factor=2
+    ),
+    cache_strategy=pw.udfs.DefaultCache(),
+)
+```
+
+## Document processing pipeline
+
+The typical document-processing chain in the xpack looks like this:
+
+```python
+import pathway as pw
+from pathway.xpacks.llm.parsers import UnstructuredParser
+from pathway.xpacks.llm.splitters import TokenCountSplitter
+from pathway.xpacks.llm.embedders import OpenAIEmbedder
+
+# 1. Read raw files
+files = pw.io.fs.read("./data/", format="binary", with_metadata=True)
+
+# 2. Parse into text chunks
+parser = UnstructuredParser(chunking_mode="by_title")
+documents = files.select(elements=parser(pw.this.data))
+documents = documents.flatten(pw.this.elements)
+documents = documents.select(text=pw.this.elements[0], metadata=pw.this.elements[1])
+
+# 3. Split into token-bounded chunks
+splitter = TokenCountSplitter(min_tokens=100, max_tokens=500, encoding_name="cl100k_base")
+chunks = documents.select(chunk=splitter(pw.this.text))
+
+# 4. Embed each chunk
+embedder = OpenAIEmbedder(api_key=os.environ["OPENAI_API_KEY"])
+embeddings = documents.select(embedding=embedder(pw.this.text))
+```
+
+## DocumentStore — one object for the full pipeline
+
+`DocumentStore` wraps parsing, splitting, embedding, and indexing into a single composable object. You pass it your source tables and call `retrieve_query` to get relevant chunks.
+
+```python
+from pathway.xpacks.llm.document_store import DocumentStore
+from pathway.stdlib.indexing.nearest_neighbors import BruteForceKnnFactory
+
+document_store = DocumentStore(
+    docs=files,
+    retriever_factory=BruteForceKnnFactory(embedder=embedder),
+    parser=parser,
+    splitter=splitter,
+)
+```
+
+See the [DocumentStore page](/llm/document-store) for the full API and HTTP server setup.
+
+## Modular RAG
+
+The xpack ships two ready-to-use RAG classes:
+
+- **`BaseRAGQuestionAnswerer`** — standard RAG: retrieve `k` documents, build a prompt, call the LLM.
+- **`AdaptiveRAGQuestionAnswerer`** — starts with fewer documents and expands the context window progressively until an answer is found, saving LLM tokens without sacrificing accuracy.
+
+Both classes expose themselves as an HTTP server via their `build_server` method. See the [RAG pipelines page](/llm/rag-pipelines) for step-by-step setup.
+
+## Rerankers
+
+After initial vector retrieval, rerankers re-score each `(query, document)` pair for finer relevance ranking:
+
+- **`LLMReranker`** — asks an LLM to score relevance on a 1–5 scale.
+- **`CrossEncoderReranker`** — uses a cross-encoder model from `sentence_transformers`.
+- **`EncoderReranker`** — uses embedding similarity from `sentence_transformers`.
+- **`rerank_topk_filter`** — keeps only the top-`k` documents after scoring.
+
+## LangChain and LlamaIndex integrations
+
+`DocumentStore` and `VectorStoreServer` both ship LangChain and LlamaIndex compatible retriever clients. You can plug Pathway's live-updating index into an existing LangChain or LlamaIndex pipeline without changing your retrieval logic.
+
+## MCP server
+
+`DocumentStore` implements `McpServable`, which means it can be exposed as an MCP (Model Context Protocol) server via `pathway.xpacks.llm.mcp_server`. This lets MCP-compatible LLM clients query your live Pathway document index directly.
+
+```python
+from pathway.xpacks.llm.mcp_server import McpServer
+
+mcp = McpServer(document_store=document_store, host="0.0.0.0", port=9000)
+mcp.run()
+```

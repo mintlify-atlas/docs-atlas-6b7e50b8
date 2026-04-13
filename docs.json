@@ -1,122 +1,107 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Pathway",
+  "theme": "palm",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#22a0ce",
+    "light": "#e0a758",
+    "dark": "#c5dce3"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/8016c2e4-ca4e-471b-91f9-f7fe16cfa5e1.jpg",
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/pathwaycom/pathway"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/pathwaycom/pathway"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "core-concepts",
+              "why-pathway"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Connecting to Data",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "connecting/connectors-overview",
+              "connecting/schema-and-types",
+              "connecting/streaming-vs-batch"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Transforming Data",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "transforming/table-operations",
+              "transforming/joins",
+              "transforming/groupby-reduce",
+              "transforming/temporal-windows",
+              "transforming/user-defined-functions"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "AI & LLM Pipelines",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "llm/overview",
+              "llm/rag-pipelines",
+              "llm/document-store",
+              "llm/embedders-parsers-splitters"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deployment/docker",
+              "deployment/cloud",
+              "deployment/persistence",
+              "deployment/monitoring"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Core API",
             "pages": [
-              "api-reference/introduction"
+              "api/table",
+              "api/schema",
+              "api/reducers",
+              "api/udfs"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "Connectors",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/connectors-io",
+              "api/connectors-kafka",
+              "api/connectors-databases"
+            ]
+          },
+          {
+            "group": "LLM Xpack",
+            "pages": [
+              "api/llm-llms",
+              "api/llm-embedders",
+              "api/llm-parsers",
+              "api/llm-vector-store"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

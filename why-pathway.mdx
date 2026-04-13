@@ -1,0 +1,149 @@
+---
+title: "Why choose Pathway for real-time stream processing"
+description: "How Pathway's Rust engine, unified batch-streaming model, and incremental computation set it apart from Flink, Spark Streaming, and Kafka Streams."
+---
+
+Building a streaming pipeline typically means choosing a framework and then working around its constraints for years. Pathway is designed to remove the most common constraints: the JVM footprint of Flink and Spark, the sharp boundary between batch and streaming code, the operational overhead of a dedicated cluster, and the gap between where Python ML libraries live and where stream processors run.
+
+## Key differentiators
+
+<CardGroup cols={2}>
+  <Card title="Rust engine, no GIL or JVM" icon="gauge-high">
+    Pathway is written in Rust. Your Python code describes the pipeline; the Rust engine executes it. There is no Python GIL limiting parallelism and no JVM introducing GC pauses. Multithreading and multiprocessing are available with a single CLI flag.
+  </Card>
+  <Card title="Unified batch and streaming" icon="arrows-left-right">
+    The same Python code runs on static files during development and on live event streams in production. You do not maintain two codebases or two pipelines. Pathway handles late data, out-of-order events, and consistency automatically.
+  </Card>
+  <Card title="Incremental computation via Differential Dataflow" icon="rotate">
+    Pathway's engine is built on Differential Dataflow, a mathematical framework for incremental computation. When new data arrives, only the downstream nodes that are actually affected are re-evaluated. This minimizes both CPU and memory usage at runtime.
+  </Card>
+  <Card title="Python-native, no cluster required" icon="python">
+    Install with `pip install pathway`. Run locally, in Docker, or on Kubernetes. No external cluster coordinator, no separate runtime to manage, and no JVM to tune. Pathway integrates directly with the Python ecosystem — mypy, pytest, pandas, and any ML library.
+  </Card>
+  <Card title="350+ connectors" icon="plug">
+    Kafka, Redpanda, PostgreSQL, S3, Google Drive, SharePoint, MongoDB, Elasticsearch, SQLite, and hundreds more via the Airbyte connector. A Python custom connector API is available when a built-in connector does not exist.
+  </Card>
+  <Card title="LLM and RAG support" icon="microchip">
+    Pathway ships LLM wrappers, document parsers, text splitters, and embedding connectors. It includes an in-memory real-time vector index and integrations with LangChain and LlamaIndex — all kept current as documents update.
+  </Card>
+  <Card title="Persistence and recovery" icon="database">
+    Pathway can snapshot the computation state to disk. After a crash or pipeline update, the engine replays from the snapshot rather than reprocessing the entire history. Persistence is enabled with a single configuration call.
+  </Card>
+  <Card title="Stateful operations" icon="layer-group">
+    Joins, groupby, temporal windows (tumbling, sliding, session), as-of joins, and interval joins are all supported natively and execute in Rust. You can mix stateful and stateless operations freely in the same pipeline.
+  </Card>
+</CardGroup>
+
+---
+
+## How Pathway compares to alternatives
+
+### Apache Flink
+
+Flink is a mature, widely deployed stream processor with a large ecosystem. Its primary constraints are operational: it requires a JVM, a cluster coordinator (JobManager + TaskManagers), and careful GC tuning for latency-sensitive workloads.
+
+<Note>
+  Pathway runs in a single process or Docker container. There is no separate cluster to provision or maintain. You can go from `pip install` to a running streaming pipeline in minutes.
+</Note>
+
+| | Apache Flink | Pathway |
+|---|---|---|
+| Runtime | JVM (Java/Scala API, Python via PyFlink) | Rust (Python API) |
+| Deployment | Cluster (JobManager + TaskManagers) | Single process, Docker, or Kubernetes |
+| Python support | PyFlink (partial) | Native Python API |
+| Batch + streaming | Separate APIs | Same code, same engine |
+| ML library integration | Limited | Full Python ecosystem |
+
+PyFlink exists, but it does not expose the full Flink API and requires translating between the Python and JVM layers. Pathway is Python-first throughout.
+
+### Apache Spark Streaming / Structured Streaming
+
+Spark's micro-batch model approximates streaming by running small batch jobs on short intervals. True event-at-a-time latency is not achievable because results are only materialized at the end of each micro-batch interval.
+
+<Note>
+  Pathway processes each event as it arrives and propagates only the incremental change through the pipeline. There is no batching interval to tune.
+</Note>
+
+| | Spark Structured Streaming | Pathway |
+|---|---|---|
+| Processing model | Micro-batch | Event-driven, incremental |
+| Latency | Seconds (batch interval) | Milliseconds |
+| Runtime | JVM | Rust |
+| Python support | PySpark | Native Python |
+| Late data handling | Watermarks + manual config | Automatic |
+
+Spark remains an excellent choice for large-scale batch analytics. For latency-sensitive streaming, its micro-batch model introduces irreducible delay.
+
+### Kafka Streams
+
+Kafka Streams is a lightweight library (no cluster required) that runs inside your application process. It is tightly coupled to Kafka and exposes a Java DSL with a separate Processor API for lower-level control.
+
+<Note>
+  Pathway is connector-agnostic: Kafka is one of many supported sources. You can mix Kafka, CSV, PostgreSQL, S3, and HTTP connectors in a single pipeline.
+</Note>
+
+| | Kafka Streams | Pathway |
+|---|---|---|
+| Language | Java / Scala | Python |
+| Source lock-in | Kafka only | 350+ connectors |
+| ML / LLM integration | Manual | Built-in xpacks |
+| Batch mode | No | Yes (same code) |
+| Deployment | JVM process | Python process / Docker |
+
+---
+
+## Differential Dataflow: incremental computation explained
+
+Most stream processors maintain state across time but recompute aggregates from scratch (or from a checkpoint) each time new data arrives. Differential Dataflow, the mathematical framework underlying Pathway's engine, tracks changes to collections over time and propagates only the *differences* — the minimal set of row-level updates needed to bring outputs up to date.
+
+For a pipeline that computes a running sum:
+
+- **Traditional approach**: each new event re-reads the accumulated state and adds to it.
+- **Differential Dataflow**: the engine knows exactly which output rows are affected by the new input row and updates only those, without touching unrelated rows.
+
+This property is especially powerful for joins and iterative algorithms, where the naive approach requires scanning large amounts of state for every new event.
+
+<Tip>
+  Differential Dataflow also correctly handles late and out-of-order events. If a delayed event arrives after a window has already been emitted, Pathway retracts the affected output rows and issues corrected results — without requiring you to write any retraction logic yourself.
+</Tip>
+
+---
+
+## Performance
+
+Pathway is benchmarked against Flink, Spark, and Kafka Streams on standard streaming workloads. In word-count benchmarks, Pathway achieves higher throughput at lower latency than all three, primarily because:
+
+1. No JVM: eliminates GC pauses and JVM warm-up overhead.
+2. Rust-level transformations: most built-in operations run entirely in Rust, bypassing the Python interpreter.
+3. In-memory columnar storage: tables are stored in memory with compact Rust data structures, not serialized to/from the heap on every operation.
+
+The [Pathway benchmark repository](https://github.com/pathwaycom/pathway-benchmarks) contains reproducible benchmarks you can run on your own hardware.
+
+---
+
+## When to consider alternatives
+
+Pathway is the right choice for Python teams that need real-time pipelines with low operational overhead and ML/LLM integration. Consider alternatives if:
+
+- Your organization already runs a managed Flink or Spark cluster and has deep expertise in its operations.
+- Your pipeline is a pure SQL transformation with no Python logic, and latency requirements are relaxed.
+- You need the full Flink or Spark ecosystem (connectors, libraries, and tooling) and can accept the JVM overhead.
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build and run your first Pathway pipeline in minutes
+  </Card>
+  <Card title="Core concepts" icon="book-open" href="/core-concepts">
+    Understand Tables, Schemas, connectors, and the dataflow model
+  </Card>
+  <Card title="Connectors overview" icon="plug" href="/connecting/connectors-overview">
+    Browse all 350+ supported data sources and sinks
+  </Card>
+  <Card title="LLM pipelines" icon="microchip" href="/llm/overview">
+    Build live RAG pipelines and document stores with Pathway
+  </Card>
+</CardGroup>

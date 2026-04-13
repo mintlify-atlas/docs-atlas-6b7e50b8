@@ -1,0 +1,255 @@
+---
+title: "Define schemas and data types in Pathway"
+description: "Declare table structure with pw.Schema, annotate columns with Pathway's type system, and control primary keys, default values, and inline schema builders."
+---
+
+Every Pathway table has a schema: a declaration of column names and their types. Schemas serve as contracts between your data sources and your pipeline logic. When you pass a schema to an input connector, Pathway enforces types at ingest time, automatically converts compatible values, and discards columns that are not listed. Schemas also propagate through the computation graph so that type errors surface before `pw.run()` is ever called.
+
+Pathway infers schemas automatically when possible, but explicit schema definitions give you stronger guarantees, enable primary-key control, and make pipelines easier to maintain.
+
+## Defining a schema
+
+Subclass `pw.Schema` and annotate each column as a class attribute. The annotation becomes the column type; any column not listed in the schema is silently dropped by the connector.
+
+```python
+import pathway as pw
+
+class OrderSchema(pw.Schema):
+    order_id: str
+    product: str
+    quantity: int
+    unit_price: float
+    shipped: bool
+```
+
+Pass the schema to any input connector via the `schema` keyword argument:
+
+```python
+table = pw.io.csv.read("./orders/", schema=OrderSchema, mode="streaming")
+```
+
+## Supported types
+
+Pathway maps Python and its own type annotations to native Rust engine types. The full set of supported column types is:
+
+| Python / Pathway type | Description |
+|---|---|
+| `int` | 64-bit signed integer |
+| `float` | 64-bit floating point |
+| `str` | UTF-8 string |
+| `bool` | Boolean |
+| `bytes` | Raw binary data |
+| `pw.Json` | Arbitrary JSON value (dict, list, scalar) |
+| `pw.DateTimeNaive` | Timezone-naive datetime |
+| `pw.DateTimeUtc` | UTC-aware datetime |
+| `pw.Duration` | Time duration / timedelta |
+| `pw.Pointer` | Row identifier / foreign key reference |
+| `typing.Any` | No type constraint — accepts anything |
+| `typing.Optional[T]` | Nullable column; accepts `T` or `None` |
+
+```python
+import typing
+import pathway as pw
+
+class EventSchema(pw.Schema):
+    event_id: str
+    occurred_at: pw.DateTimeUtc
+    duration_ms: pw.Duration
+    payload: pw.Json
+    raw_bytes: bytes
+    parent_id: typing.Optional[pw.Pointer]
+    metadata: typing.Any
+```
+
+<Note>
+  `any` (lowercase) is a Python built-in function, not a type. Always use `typing.Any` for untyped columns — using `any` raises a `ValueError` at schema definition time.
+</Note>
+
+## Column definitions
+
+`pw.column_definition()` attaches extra properties to a column beyond its type: a primary key flag, a default value, a human-readable description, and an example value used by the HTTP connector's auto-generated OpenAPI schema.
+
+```python
+class ProductSchema(pw.Schema):
+    sku: str = pw.column_definition(primary_key=True)
+    name: str
+    price: float = pw.column_definition(default_value=0.0)
+    category: str = pw.column_definition(default_value="uncategorized")
+    description: str = pw.column_definition(
+        description="Marketing copy for the product.",
+        example="A durable stainless steel water bottle.",
+    )
+```
+
+### Primary keys
+
+By default Pathway auto-generates a unique row ID for each row. Declaring one or more columns as `primary_key=True` tells Pathway to derive the row ID from those column values instead. This makes upserts and joins on natural keys predictable.
+
+```python
+class SessionSchema(pw.Schema):
+    # Composite primary key: (user_id, session_id) together identify a row
+    user_id: int = pw.column_definition(primary_key=True)
+    session_id: str = pw.column_definition(primary_key=True)
+    started_at: pw.DateTimeUtc
+    page_views: int
+```
+
+### Default values
+
+When an input record is missing a column value, Pathway substitutes the `default_value`. Without a default, a missing column raises a parse error.
+
+```python
+class MetricSchema(pw.Schema):
+    name: str = pw.column_definition(primary_key=True)
+    value: float
+    unit: str = pw.column_definition(default_value="")
+    tags: pw.Json = pw.column_definition(default_value={})
+```
+
+## Inline schema builders
+
+Defining a class is not always practical — for example, when generating schemas programmatically. Pathway provides three alternative approaches.
+
+<Tabs>
+  <Tab title="schema_builder (dict)">
+    `pw.schema_builder()` accepts a dictionary that maps column names to `pw.column_definition()` calls. The `dtype` parameter inside `column_definition` sets the type; omitting it defaults to `typing.Any`.
+
+    ```python
+    import pathway as pw
+
+    schema = pw.schema_builder(
+        columns={
+            "order_id": pw.column_definition(dtype=str, primary_key=True),
+            "amount":   pw.column_definition(dtype=float),
+            "status":   pw.column_definition(dtype=str, default_value="pending"),
+        },
+        name="OrderSchema",
+    )
+
+    table = pw.io.csv.read("./orders/", schema=schema, mode="static")
+    ```
+
+    The resulting schema is equivalent to:
+
+    ```python
+    class OrderSchema(pw.Schema):
+        order_id: str = pw.column_definition(primary_key=True)
+        amount: float
+        status: str = pw.column_definition(default_value="pending")
+    ```
+  </Tab>
+  <Tab title="schema_from_types (kwargs)">
+    `pw.schema_from_types()` is a shorthand for simple schemas where you only need to declare types — no primary keys, no defaults.
+
+    ```python
+    import pathway as pw
+
+    schema = pw.schema_from_types(order_id=str, amount=float, status=str)
+
+    table = pw.io.csv.read("./orders/", schema=schema, mode="static")
+    ```
+
+    This is equivalent to:
+
+    ```python
+    class OrderSchema(pw.Schema):
+        order_id: str
+        amount: float
+        status: str
+    ```
+  </Tab>
+  <Tab title="schema_from_pandas (DataFrame)">
+    `pw.schema_from_pandas()` infers a schema from a Pandas DataFrame's column types. This is useful when migrating from a Pandas-based pipeline.
+
+    ```python
+    import pathway as pw
+    import pandas as pd
+
+    df = pd.DataFrame({
+        "order_id": pd.Series(["A1", "A2"], dtype=str),
+        "amount":   pd.Series([10.5, 20.0], dtype=float),
+        "quantity": pd.Series([1, 2], dtype=int),
+    })
+
+    schema = pw.schema_from_pandas(df, id_from=["order_id"])
+    table = pw.debug.table_from_pandas(df, schema=schema)
+    ```
+  </Tab>
+</Tabs>
+
+## Schema properties
+
+`pw.SchemaProperties` carries table-level metadata. Currently the only supported property is `append_only`, which signals to the engine that rows are never retracted — enabling certain throughput optimizations.
+
+```python
+import pathway as pw
+
+class LogSchema(pw.Schema, append_only=True):
+    timestamp: pw.DateTimeUtc
+    level: str
+    message: str
+```
+
+Or with `schema_builder`:
+
+```python
+schema = pw.schema_builder(
+    columns={
+        "timestamp": pw.column_definition(dtype=pw.DateTimeUtc),
+        "level":     pw.column_definition(dtype=str),
+        "message":   pw.column_definition(dtype=str),
+    },
+    properties=pw.SchemaProperties(append_only=True),
+)
+```
+
+## Inspecting a schema at runtime
+
+During development you can print the inferred or declared schema of any table. These calls execute when the pipeline graph is built, before `pw.run()` is called.
+
+```python
+import pathway as pw
+
+class InputSchema(pw.Schema):
+    age: int
+    owner: str
+    pet: str
+
+t = pw.io.csv.read("dataset.csv", schema=InputSchema, mode="static")
+
+# Print all column types as a dict
+print(t.typehints())
+# {'age': <class 'int'>, 'owner': <class 'str'>, 'pet': <class 'str'>}
+
+# Print the type of a single column
+print(t.schema["age"])
+# <class 'int'>
+```
+
+## Type casting
+
+To cast values in an existing table, use `pw.cast`:
+
+```python
+# Cast the "value" column to int
+t = t.select(value=pw.cast(int, pw.this.value))
+```
+
+When Pathway cannot infer the output type of a `pw.apply` call, use `pw.apply_with_type` to declare it explicitly:
+
+```python
+t = t.select(
+    value=pw.apply_with_type(lambda x: int(x) + 1, int, pw.this.value)
+)
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Connectors overview" icon="plug" href="/connecting/connectors-overview">
+    See all input and output connectors and how to configure them.
+  </Card>
+  <Card title="Streaming vs. static mode" icon="arrows-left-right" href="/connecting/streaming-vs-batch">
+    Learn how the same schema-based pipeline runs in both continuous streaming and one-shot batch mode.
+  </Card>
+</CardGroup>

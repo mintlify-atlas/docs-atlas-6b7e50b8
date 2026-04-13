@@ -1,0 +1,281 @@
+---
+title: "Pathway core concepts: Tables, Schemas, and dataflow"
+description: "Understand the key abstractions in Pathway: Table, Schema, Pointer, connectors, transformations, and how pw.run() executes the dataflow graph."
+---
+
+Pathway models data processing as a **dataflow graph**. You write Python to describe the graph — which sources to read, what transformations to apply, and where to send results — and then `pw.run()` hands that graph to the Rust engine, which executes it incrementally as data arrives. Understanding the core abstractions makes it easy to reason about how pipelines behave at runtime.
+
+## The build-then-run model
+
+Before diving into individual concepts, it is important to understand the separation Pathway enforces between *building* the pipeline and *running* it.
+
+```python
+import pathway as pw
+
+# This line builds a node in the dataflow graph.
+# No CSV files are read, no data exists yet.
+table = pw.io.csv.read("./input/", schema=MySchema)
+
+# This transformation adds another node to the graph.
+result = table.filter(table.value >= 0)
+
+# Only now does the Rust engine start and data flows through the graph.
+pw.run()
+```
+
+Every call to a connector or transformation is a declaration — it populates the computation graph. `pw.run()` is the single moment execution begins. This design makes it safe to inspect, test, and compose pipelines without side effects.
+
+## Core abstractions
+
+<CardGroup cols={2}>
+  <Card title="Schema" icon="list-check">
+    A typed contract that declares column names and types for a table. Pathway uses schemas to enforce type safety and to optimize the Rust execution plan.
+  </Card>
+  <Card title="Table" icon="table">
+    A live, incrementally updated snapshot of a data stream, organized into typed columns and rows. Tables are the primary unit of data in Pathway.
+  </Card>
+  <Card title="Pointer" icon="fingerprint">
+    An opaque, system-generated unique identifier for each row. Pointers act as primary keys when no explicit key is defined and are used internally by join and index operations.
+  </Card>
+  <Card title="Connector" icon="plug">
+    An interface to an external system. Input connectors produce tables from data sources; output connectors forward table changes to sinks.
+  </Card>
+  <Card title="Transformer" icon="shuffle">
+    A pure function on one or more tables that returns a new table. Transformers are the building blocks of the dataflow graph.
+  </Card>
+  <Card title="pw.run()" icon="play">
+    The single call that starts the Rust engine. The engine evaluates the dataflow graph incrementally until the process is terminated.
+  </Card>
+</CardGroup>
+
+---
+
+## Schema
+
+A `pw.Schema` class declares the structure of a table's columns. It is required when connecting an input connector so Pathway knows how to parse and type incoming data.
+
+```python
+import pathway as pw
+
+class SensorSchema(pw.Schema):
+    device_id: str = pw.column_definition(primary_key=True)
+    temperature: float
+    timestamp: int
+```
+
+Schemas support the following base types:
+
+| Type | Python annotation |
+|---|---|
+| Boolean | `bool` |
+| Integer | `int` |
+| Floating point | `float` |
+| String | `str` |
+| Binary | `bytes` |
+| Nullable | `Optional[T]` (e.g. `Optional[float]`) |
+| Datetime | `datetime.datetime` |
+| JSON | `pw.Json` |
+
+Use `pw.column_definition()` to annotate a column with a primary key flag, default value, or other properties. A table can have at most one primary key column; if none is specified, Pathway generates a `Pointer` for each row automatically.
+
+---
+
+## Table
+
+A `pw.Table` is the central data structure in Pathway. It represents the current state of a data stream as a relational table — rows and typed columns — and is updated incrementally as new events arrive.
+
+```python
+# Produced by an input connector
+input_table = pw.io.csv.read("./input/", schema=SensorSchema)
+
+# Produced by a transformation
+hot_devices = input_table.filter(input_table.temperature > 80.0)
+```
+
+Tables are **immutable from the user's perspective**: every transformation returns a new table, leaving the source unchanged. Under the hood, the Rust engine maintains a compact representation of the table's current state and applies delta updates as data arrives.
+
+### Accessing columns with `pw.this`
+
+Inside transformation expressions, `pw.this` is a self-reference to the current table. It allows you to refer to columns without naming the table variable explicitly, which is especially convenient inside chained expressions.
+
+```python
+# pw.this.temperature refers to the temperature column of the table being transformed
+above_threshold = (
+    input_table
+    .filter(pw.this.temperature > 80.0)
+    .select(pw.this.device_id, pw.this.temperature)
+)
+```
+
+---
+
+## Pointer
+
+Every row in a Pathway table has a unique `pw.Pointer` identifier. When you define a `primary_key=True` column, Pathway derives the pointer from that column's value. When no primary key is defined, Pathway generates one automatically.
+
+```python
+class ItemSchema(pw.Schema):
+    name: str = pw.column_definition(primary_key=True)
+    count: int
+
+items = pw.io.csv.read("./items/", schema=ItemSchema)
+# items.id holds the Pointer for each row, derived from the name column
+```
+
+Pointers are opaque — you cannot construct them directly in Python. They appear in join operations and in output streams, where they identify which row an update applies to.
+
+---
+
+## Connectors
+
+Connectors are Pathway's interface with the external world. **Input connectors** read from a data source and produce a `pw.Table`. **Output connectors** watch a table for changes and forward those changes to a sink.
+
+### Input connectors
+
+```python
+# CSV files in a directory — picks up new and modified files automatically
+csv_table = pw.io.csv.read("./input/", schema=SensorSchema)
+
+# Kafka topic
+kafka_table = pw.io.kafka.read(
+    rdkafka_settings,
+    topic="sensors",
+    schema=SensorSchema,
+    format="json",
+)
+
+# PostgreSQL table via CDC (Debezium)
+cdc_table = pw.io.debezium.read(
+    rdkafka_settings,
+    schema=SensorSchema,
+    topic_name="pg.public.sensors",
+)
+```
+
+<Note>
+  Pathway ships with connectors for Kafka, PostgreSQL, SQLite, S3, Google Drive, SharePoint, MongoDB, Elasticsearch, and many more. The Airbyte connector provides access to 300+ additional sources. See [connectors overview](/connecting/connectors-overview) for the full list.
+</Note>
+
+### Output connectors
+
+Output connectors receive a stream of row-level deltas from Pathway and forward them to the target system. Each delta carries a `diff` flag (`+1` for insertion, `-1` for deletion) and a `time` timestamp.
+
+```python
+# Append updates to a JSON Lines file
+pw.io.jsonlines.write(result_table, "output.jsonl")
+
+# Write to a Kafka topic
+pw.io.kafka.write(result_table, rdkafka_settings, topic_name="results", format="json")
+
+# Upsert into PostgreSQL (Pathway maps +1/-1 deltas to SQL INSERT/DELETE/UPDATE)
+pw.io.postgres.write(result_table, psql_settings, "result_table")
+```
+
+---
+
+## Transformations
+
+Transformations are pure operations on tables. Each one adds a node to the dataflow graph and returns a new table. Pathway provides two categories:
+
+**Stateless transformations** process each row independently, with no memory of past rows:
+
+```python
+# filter: keep rows matching a predicate
+positives = table.filter(pw.this.value >= 0)
+
+# select: project or compute columns
+summary = table.select(pw.this.device_id, doubled=pw.this.value * 2)
+
+# apply an arbitrary Python function per row
+uppercased = table.select(name=pw.apply(str.upper, pw.this.name))
+```
+
+**Stateful transformations** require memory across rows and must retain state as the stream grows:
+
+```python
+# groupby + reduce: aggregate groups
+totals = (
+    table
+    .groupby(pw.this.device_id)
+    .reduce(total=pw.reducers.sum(pw.this.value))
+)
+
+# join: combine two tables on a predicate
+joined = measurements.join(
+    thresholds,
+    pw.left.device_id == pw.right.device_id,
+).select(*pw.left, pw.right.threshold)
+```
+
+For advanced time-aware operations — tumbling windows, sliding windows, interval joins — see [temporal windows](/transforming/temporal-windows).
+
+---
+
+## Dataflow
+
+The dataflow is the directed acyclic graph (DAG) that Pathway builds from your connectors and transformations. Each table is a node; each transformation is a directed edge.
+
+```
+[CSV files] --input connector--> [input_table]
+                                      |
+                                   .filter()
+                                      |
+                               [filtered_table]
+                                      |
+                                  .reduce()
+                                      |
+                               [result_table]
+                                      |
+                            output connector
+                                      |
+                              [output.jsonl]
+```
+
+The Rust engine traverses this graph incrementally. When a new event arrives at an input connector, only the downstream nodes that depend — directly or transitively — on the affected rows are re-evaluated. Everything else remains unchanged.
+
+---
+
+## `pw.run()` and the two execution modes
+
+`pw.run()` submits the dataflow graph to the Rust engine. It blocks until the process is terminated.
+
+```python
+pw.run()
+```
+
+Pathway supports two modes:
+
+**Streaming mode** (default): connectors listen for new events indefinitely. The pipeline runs until you send `SIGINT` (Ctrl-C) or terminate the process. This is the correct mode for production workloads.
+
+**Static mode**: used during development and testing. When all input connectors point to finite sources (e.g., a directory that is not being written to), Pathway processes all available data and exits cleanly.
+
+```python
+# Static mode: read a fixed CSV file, process it, write output, and exit
+table = pw.io.csv.read("./data.csv", schema=MySchema, mode="static")
+result = table.reduce(total=pw.reducers.sum(pw.this.value))
+pw.io.jsonlines.write(result, "output.jsonl")
+pw.run()
+```
+
+<Tip>
+  Use static mode with `pw.debug.table_from_pandas()` and `pw.debug.compute_and_print()` to write unit tests for your transformations without any I/O connectors.
+</Tip>
+
+---
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build and run a complete streaming pipeline step by step
+  </Card>
+  <Card title="Connectors overview" icon="plug" href="/connecting/connectors-overview">
+    Browse all available input and output connectors
+  </Card>
+  <Card title="Table operations" icon="table" href="/transforming/table-operations">
+    Full reference for select, filter, join, groupby, and more
+  </Card>
+  <Card title="Why Pathway" icon="gauge-high" href="/why-pathway">
+    Understand the Rust engine, incremental computation, and how Pathway compares to alternatives
+  </Card>
+</CardGroup>

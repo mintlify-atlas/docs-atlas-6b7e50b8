@@ -1,0 +1,271 @@
+---
+title: "Joining tables in Pathway: inner, left, and outer joins"
+description: "Join Pathway tables with inner, left, right, outer, interval, and asof joins. Covers pw.join syntax, pw.left/pw.right references, chaining, and foreign keys."
+---
+
+A join in Pathway combines columns from two tables by pairing rows that satisfy a matching condition. Pathway evaluates joins incrementally: every time a row in either input table is inserted, updated, or deleted, only the affected join output rows are recomputed. All join variants share a common pattern — call a join method, provide the match condition, then call `.select()` to choose the output columns.
+
+## Join syntax
+
+The general form is:
+
+```python
+left.join(right, left.col == right.other_col).select(...)
+```
+
+<Warning>
+  The order of operands in the condition matters. `left.col == right.other_col` is valid; `right.other_col == left.col` is not accepted.
+</Warning>
+
+## Inner join
+
+An inner join returns only the rows that have a match in both tables:
+
+```python
+import pathway as pw
+
+friends = pw.debug.table_from_markdown("""
+    | name  | budget
+  1 | Alice | 13
+  2 | Bob   | 10
+  3 | Carol | 11
+  4 | Dan   | 12
+""")
+
+allergies = pw.debug.table_from_markdown("""
+     | person | allergy
+  21 | Alice  | milk
+  22 | Bob    | eggs
+  23 | Carol  | peanuts
+  24 | Carol  | milk
+""")
+
+allergens_in_menu = pw.debug.table_from_markdown("""
+     | dish              | allergen
+  31 | pancakes_with_jam | milk
+  32 | pancakes_with_jam | eggs
+  33 | pb_jam_sandwich   | peanuts
+  34 | jam_pb_pancakes   | eggs
+""")
+
+# Find all person-dish combinations that are unsafe
+bad_match = allergies.join(
+    allergens_in_menu,
+    allergies.allergy == allergens_in_menu.allergen,
+).select(allergens_in_menu.dish, allergies.person)
+
+pw.debug.compute_and_print(bad_match)
+```
+
+Inside `.select()` after a join, you can reference columns from both tables directly. Pathway resolves them without ambiguity because the column belongs to the left or right side.
+
+## `pw.left` and `pw.right`
+
+When chaining multiple joins, use `pw.left` to refer to the accumulated result of prior operations and `pw.right` to refer to the table passed as the join argument. This lets you write long chains without storing intermediate results in variables:
+
+```python
+result = (
+    friends
+    .join_left(allergies, friends.name == allergies.person)
+    .select(friends.name, allergies.allergy, friends.budget)
+    .join_left(allergens_in_menu, pw.left.allergy == pw.right.allergen)
+    .select(pw.this.name, allergens_in_menu.dish)
+)
+```
+
+In the second join, `pw.left` addresses the table produced by the first join-select pair — you do not need a variable name for it.
+
+## Outer joins
+
+<Tabs>
+  <Tab title="join_left">
+    `join_left` keeps all rows from the left table. Rows with no match in the right table have `None` in the right table's columns.
+
+    ```python
+    people_allergies = friends.join_left(
+        allergies,
+        friends.name == allergies.person,
+    ).select(friends.name, allergies.allergy)
+
+    pw.debug.compute_and_print(people_allergies)
+    ```
+
+    Dan has no allergy entry, so `allergies.allergy` is `None` for Dan's row. Use `pw.coalesce` to substitute a default:
+
+    ```python
+    result = friends.join_left(
+        allergies,
+        friends.name == allergies.person,
+    ).select(
+        friends.name,
+        allergy=pw.coalesce(allergies.allergy, "none"),
+    )
+    ```
+  </Tab>
+  <Tab title="join_right">
+    `join_right` keeps all rows from the right table. It is the mirror of `join_left`.
+
+    ```python
+    # Equivalent to the join_left example above (except for auto-generated IDs)
+    people_allergies = allergies.join_right(
+        friends,
+        allergies.person == friends.name,
+    ).select(friends.name, allergies.allergy)
+    ```
+
+    Note that when you call `join_right`, the left-hand table in the condition must be the table on which you called the method (`allergies` here), not the argument table.
+  </Tab>
+  <Tab title="join_outer">
+    `join_outer` is a full outer join — it retains unmatched rows from *both* tables. Unmatched columns are `None`.
+
+    ```python
+    other_group = pw.debug.table_from_markdown("""
+        | name  | budget
+      5 | Bob   | 12
+      6 | Carol | 14
+      7 | Eve   | 12
+    """)
+
+    pw.debug.compute_and_print(
+        friends.join_outer(other_group, friends.name == other_group.name).select(
+            l_name=friends.name,
+            r_name=other_group.name,
+        )
+    )
+    ```
+
+    Alice and Dan appear with `r_name=None`; Eve appears with `l_name=None`. Bob and Carol are matched.
+  </Tab>
+</Tabs>
+
+## Self joins
+
+To join a table with itself, create a copy with `.copy()` first:
+
+```python
+# Find pairs of people with the same allergy
+same_allergies = (
+    allergies.join(
+        allergies_copy := allergies.copy(),
+        allergies.allergy == allergies_copy.allergy,
+    )
+    .select(l_name=allergies.person, r_name=allergies_copy.person)
+    .filter(pw.this.l_name != pw.this.r_name)
+)
+```
+
+## ID inheritance
+
+By default, a join produces new auto-generated IDs. You can inherit IDs from one of the source tables by passing `id=table.id`. This works only when the operation guarantees that no two joined rows produce the same ID:
+
+```python
+result = allergies.join(
+    friends,
+    allergies.person == friends.name,
+    id=allergies.id,
+).select(friends.name, allergies.allergy, friends.budget)
+```
+
+If `friends.id` were used here instead, Pathway would raise a `KeyError` at runtime because one friend (Carol) has multiple allergy rows, producing duplicate IDs.
+
+## Joins on foreign keys
+
+Pathway IDs are `Pointer` values, not plain integers. When you have a table with integer foreign keys that refer to another table's row IDs, convert them first with `.pointer_from()`:
+
+```python
+likes = pw.debug.table_from_markdown("""
+    | f_id | m_id
+  1 |    1 |   11
+  2 |    1 |   13
+  3 |    2 |   12
+""")
+
+# Convert integer columns to pointers into friends and menu
+likes = likes.with_columns(
+    f_id_ptr=friends.pointer_from(likes.f_id),
+    m_id_ptr=menu.pointer_from(likes.m_id),
+)
+
+# Now join on the pointer columns
+result = friends.join(likes, friends.id == likes.f_id_ptr).select(
+    friends.name, likes.m_id_ptr
+)
+```
+
+## Temporal joins
+
+For joins that match rows within a time interval or on the closest preceding/following timestamp, Pathway provides two specialized variants.
+
+### Interval join
+
+`interval_join` (and its outer variants) matches rows from two tables whose timestamps fall within a specified interval of each other. It is the right tool when events in two streams do not have exactly aligned timestamps:
+
+```python
+from datetime import timedelta
+
+# Match vehicle location records to maintenance events
+# occurring in the 30 minutes before the location update
+records = vehicle_locations.interval_join_left(
+    maintenance,
+    pw.left.timestamp,
+    pw.right.start_time,
+    pw.temporal.interval(-maintenance_period_sec, 0),
+    pw.left.route_id == pw.right.route_id,
+).select(
+    vehicle_locations.timestamp,
+    vehicle_locations.vehicle_id,
+    delay_sec=60.0 * pw.coalesce(pw.right.delay_minutes, 0),
+)
+```
+
+See [temporal windows](/transforming/temporal-windows) for the full interval join reference.
+
+### Asof join
+
+`asof_join` matches each row in the left table to the closest row in the right table by timestamp. Three directions are supported: `BACKWARD` (last row at or before the event), `FORWARD` (next row at or after the event), and `NEAREST` (closest in either direction):
+
+```python
+merged = events_table.asof_join(
+    price_table,
+    events_table.t,
+    price_table.t,
+    events_table.symbol == price_table.symbol,
+    how=pw.JoinMode.LEFT,
+    direction=pw.temporal.Direction.FORWARD,
+).select(
+    symbol=events_table.symbol,
+    headline=events_table.headline,
+    daily_return=price_table.daily_return,
+    event_t=events_table.t,
+    price_t=price_table.t,
+)
+```
+
+See [temporal windows](/transforming/temporal-windows) for the complete asof join reference.
+
+## Chaining joins
+
+Joins can be chained with selects to build multi-hop pipelines. The pattern `pw.left` always refers to the most recent select result in the chain:
+
+```python
+feasible_choice = (
+    friends.join(likes, friends.id == likes.f_id_ptr)
+    .select(friends.name, friends.budget, likes.m_id_ptr)
+    .join(menu, pw.left.m_id_ptr == menu.id)
+    .select(pw.left.name, pw.left.budget, menu.dish, menu.price)
+    .join_left(allergies, pw.left.name == pw.right.person)
+    .select(*pw.left[["name", "budget", "dish", "price"]], allergies.allergy)
+    .join(allergens_in_menu, pw.left.dish == pw.right.dish)
+    .select(
+        *pw.left[["name", "budget", "dish", "price", "allergy"]],
+        allergens_in_menu.allergen,
+    )
+    .filter((pw.this.price <= pw.this.budget) & (pw.this.allergy != pw.this.allergen))
+    .groupby(*pw.this)
+    .reduce(*pw.this)
+)
+```
+
+<Tip>
+  Use `.groupby(...).reduce(...)` after a join to deduplicate rows that arise from many-to-many relationships. See [groupby and reduce](/transforming/groupby-reduce).
+</Tip>

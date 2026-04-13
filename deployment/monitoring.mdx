@@ -1,0 +1,215 @@
+---
+title: "Monitor Pathway with the web dashboard and OpenTelemetry"
+description: "Use Pathway's built-in web dashboard and OpenTelemetry OTLP exporter to track pipeline latency, message throughput, and operator health in real time."
+---
+
+Pathway exposes two complementary monitoring interfaces: a built-in **web dashboard** for visual pipeline inspection, and an **OpenTelemetry (OTLP) exporter** for integrating with production observability stacks like Grafana, Prometheus, and Jaeger. Both are configured through `pw.set_monitoring_config()` and both require a free Pathway Scale license key.
+
+<Note>
+  The web dashboard and OpenTelemetry monitoring features require a **Pathway Scale license**. The license is free — [get yours here](https://pathway.com/get-license).
+</Note>
+
+## Web dashboard
+
+The web dashboard provides a real-time view of the pipeline's operator graph, per-operator latency, and memory consumption. You launch it as a separate process against the metrics files written by a running pipeline.
+
+### Starting the dashboard
+
+<Steps>
+  <Step title="Add monitoring config to your pipeline">
+    Call `pw.set_license_key` and `pw.set_monitoring_config` before `pw.run()`. Pass `detailed_metrics_dir` to tell Pathway where to write the metrics SQLite database.
+
+    ```python
+    import pathway as pw
+
+    pw.set_license_key("YOUR-LICENSE-KEY")
+    pw.set_monitoring_config(detailed_metrics_dir=".")
+
+    # Your pipeline here ...
+
+    pw.run()
+    ```
+  </Step>
+  <Step title="Run your pipeline">
+    Start your pipeline as normal. Pathway begins writing metrics to the directory you specified.
+
+    ```bash
+    python main.py
+    ```
+
+    To increase the metrics refresh frequency, set the interval via an environment variable:
+
+    ```bash
+    PATHWAY_METRICS_READER_INTERVAL_SECONDS=1 python main.py
+    ```
+  </Step>
+  <Step title="Open the dashboard">
+    In a separate terminal, launch the dashboard CLI. It reads the metrics files from the current directory by default.
+
+    ```bash
+    pathway web-dashboard
+    ```
+
+    Open the URL printed in the terminal (default: `http://localhost:3000`) in your browser.
+  </Step>
+</Steps>
+
+### Dashboard features
+
+- **Operator graph** — interactive graph of the full dataflow with operator types and connections.
+- **Per-operator latency** — time each operator spends processing each mini-batch.
+- **Memory usage** — RAM consumption per operator over time.
+- **Message throughput** — message counts per input connector and output connector.
+
+## OpenTelemetry integration
+
+For production deployments, Pathway exports traces, metrics, and logs via the OpenTelemetry Protocol (OTLP) over gRPC. This makes it compatible with any OpenTelemetry Collector and downstream backends such as Grafana Loki (logs), Grafana Tempo (traces), and Prometheus (metrics).
+
+### Enabling OTLP export
+
+Set the `server_endpoint` in `pw.set_monitoring_config` to point at your OpenTelemetry Collector's gRPC endpoint:
+
+```python
+import pathway as pw
+
+pw.set_license_key("YOUR-LICENSE-KEY")
+pw.set_monitoring_config(server_endpoint="http://localhost:4317")
+
+# Your pipeline here ...
+
+pw.run()
+```
+
+Once the pipeline starts, telemetry data begins flowing to the collector. You should see the first entries appear within a few seconds.
+
+### Setting up a local OpenTelemetry Collector
+
+If you do not already have a collector, you can run the official Docker image for local testing.
+
+<Steps>
+  <Step title="Create a collector config file">
+    Save the following as `config.yaml`. It configures an OTLP gRPC receiver and a debug exporter that prints collected data to stdout.
+
+    ```yaml
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+
+    exporters:
+      debug:
+        verbosity: detailed
+
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          exporters: [debug]
+        metrics:
+          receivers: [otlp]
+          exporters: [debug]
+        logs:
+          receivers: [otlp]
+          exporters: [debug]
+    ```
+  </Step>
+  <Step title="Start the collector">
+    Run the collector container, mounting your config file and exposing the gRPC port:
+
+    ```bash
+    docker run \
+      -v $(pwd)/config.yaml:/etc/otelcol-contrib/config.yaml \
+      -p 4317:4317 \
+      otel/opentelemetry-collector-contrib:latest
+    ```
+  </Step>
+  <Step title="Start your Pathway pipeline">
+    With the collector running on port 4317:
+
+    ```python
+    pw.set_monitoring_config(server_endpoint="http://localhost:4317")
+    ```
+
+    Run your pipeline and watch the collector's stdout for incoming telemetry.
+  </Step>
+</Steps>
+
+### Forwarding to Grafana Cloud
+
+To ship logs to Grafana Loki, extend your collector config with the Loki exporter and basic auth:
+
+```yaml
+extensions:
+  basicauth/grafana_cloud_loki:
+    client_auth:
+      username: "<GRAFANA_USER>"
+      password: "<GRAFANA_API_TOKEN>"
+
+exporters:
+  debug:
+    verbosity: detailed
+  loki/grafana_cloud_logs:
+    endpoint: "<GRAFANA_LOKI_URL>"
+    auth:
+      authenticator: basicauth/grafana_cloud_loki
+
+service:
+  extensions: [basicauth/grafana_cloud_loki]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [loki/grafana_cloud_logs, debug]
+```
+
+Replace `<GRAFANA_USER>`, `<GRAFANA_API_TOKEN>`, and `<GRAFANA_LOKI_URL>` with values from your Grafana Cloud organization's **Send Logs** page under the Loki section.
+
+After restarting the collector, open Grafana → **Explore**, select your Loki data source, and filter by the label `service_name=~".*pathway"` to see your pipeline's log stream.
+
+<Tip>
+  The same pattern applies to Prometheus (metrics) and Grafana Tempo (traces). A complete example configuration for all three is available in the [Pathway examples repository](https://github.com/pathwaycom/pathway/tree/main/examples/projects/monitoring).
+</Tip>
+
+## `pw.set_monitoring_config` reference
+
+```python
+pw.set_monitoring_config(
+    server_endpoint=None,        # OTLP gRPC endpoint, e.g. "http://localhost:4317"
+    detailed_metrics_dir=None,   # Directory for the web dashboard's SQLite metrics files
+)
+```
+
+Set `server_endpoint` to enable OTLP export, `detailed_metrics_dir` to enable the web dashboard, or both simultaneously.
+
+## `MonitoringLevel` options
+
+When calling `pw.run()` you can suppress monitoring output entirely for scripts where observability is not needed:
+
+```python
+# Default: logs warnings and errors
+pw.run(monitoring_level=pw.MonitoringLevel.ALL)
+
+# Suppress all monitoring output
+pw.run(monitoring_level=pw.MonitoringLevel.NONE)
+```
+
+`MonitoringLevel.NONE` is useful in notebooks or test harnesses where monitoring output is noise.
+
+## HTTP port for the monitoring HTTP server
+
+By default Pathway's internal HTTP monitoring server listens on a random port. To pin it to a specific port, set the `PATHWAY_MONITORING_HTTP_PORT` environment variable before starting the pipeline:
+
+```bash
+PATHWAY_MONITORING_HTTP_PORT=20000 python main.py
+```
+
+This is useful when you need a stable scrape target for Prometheus or when port mapping through a container:
+
+```bash
+docker run -e PATHWAY_MONITORING_HTTP_PORT=20000 -p 20000:20000 my-pathway-app
+```
+
+## Next steps
+
+- [Persistence](/deployment/persistence) — checkpoint pipeline state so it survives restarts.
+- [Docker deployment](/deployment/docker) — package and run your monitored pipeline in a container.
+- [Cloud deployment](/deployment/cloud) — deploy to GCP, AWS, Azure, or Kubernetes.

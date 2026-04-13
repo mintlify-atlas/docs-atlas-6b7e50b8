@@ -1,0 +1,241 @@
+---
+title: "Groupby and reduce: aggregate streaming data"
+description: "Aggregate Pathway tables with groupby().reduce() using built-in reducers (sum, count, min, max, argmin, ndarray) and custom stateful accumulators."
+---
+
+`groupby` and `reduce` are Pathway's primary aggregation primitives. They work together to partition a table into groups and compute aggregate values across each group's rows. Because Pathway is a streaming system, the result of a `groupby().reduce()` is a live table: it is updated whenever rows are inserted, modified, or deleted in the upstream table.
+
+## Basic pattern
+
+```python
+import pathway as pw
+
+table.groupby(*grouping_columns).reduce(**aggregates)
+```
+
+`groupby(*C)` partitions the rows by the unique combinations of values in columns `C`. It returns a `GroupedTable` — an object that holds one logical row per unique tuple of grouping-key values, plus a collection of the remaining column values for each group.
+
+`reduce(...)` processes each collection with a reducer function and returns a regular `Table`.
+
+## Example: counting poll votes
+
+```python
+import pathway as pw
+
+poll = pw.debug.table_from_markdown("""
+    | food_item | label     | vote | fractional_vote
+  0 | tomato    | fruit     |    1 |             0.5
+  1 | tomato    | vegetable |    0 |             0.5
+  2 | apple     | fruit     |    1 |             1.0
+  3 | apple     | vegetable |    0 |             0.0
+  4 | pepper    | vegetable |    1 |             0.5
+  5 | pepper    | fruit     |    0 |             0.5
+""")
+
+aggregated = poll.groupby(poll.food_item, poll.label).reduce(
+    poll.food_item,
+    poll.label,
+    total_votes=pw.reducers.sum(poll.vote),
+    total_fractional_vote=pw.reducers.sum(poll.fractional_vote),
+)
+
+pw.debug.compute_and_print(aggregated)
+```
+
+Grouping columns (`food_item`, `label`) can be passed to `reduce` as plain columns without a reducer — their values are identical within each group. All other columns must be processed by a reducer before they can appear in `reduce`.
+
+## Built-in reducers
+
+All reducers live in `pw.reducers`:
+
+| Reducer | Description |
+|---|---|
+| `sum(col)` | Sum of all values in the group |
+| `count()` | Number of rows in the group |
+| `min(col)` | Minimum value |
+| `max(col)` | Maximum value |
+| `avg(col)` | Arithmetic mean |
+| `any(col)` | An arbitrary value from the group |
+| `argmin(col)` | ID of the row with the minimum value |
+| `argmax(col)` | ID of the row with the maximum value |
+| `earliest(col)` | Value from the first row in processing time |
+| `latest(col)` | Value from the last row in processing time |
+| `unique(col)` | The unique value in the group — raises if the value is not unique |
+| `tuple(col)` | All values as a tuple (insertion order) |
+| `sorted_tuple(col)` | All values as a sorted tuple |
+| `ndarray(col)` | All values as a NumPy array |
+| `count_distinct(col)` | Exact count of distinct values |
+| `udf_reducer(cls)` | Custom reducer from a `BaseCustomAccumulator` class |
+
+<CodeGroup>
+
+```python sum and count
+result = poll.groupby(poll.food_item).reduce(
+    poll.food_item,
+    votes=pw.reducers.sum(poll.vote),
+    count=pw.reducers.count(),
+)
+```
+
+```python argmax — find the winning label
+relative_score = (
+    poll.groupby(poll.food_item)
+    .reduce(
+        poll.food_item,
+        total_fv=pw.reducers.sum(poll.fractional_vote),
+    )
+    .join(aggregated, pw.left.food_item == pw.right.food_item)
+    .select(
+        pw.left.food_item,
+        pw.right.label,
+        label_fv=pw.right.total_fractional_vote,
+        total_fv=pw.left.total_fv,
+    )
+)
+
+winner = (
+    relative_score.groupby(relative_score.food_item)
+    .reduce(argmax_id=pw.reducers.argmax(relative_score.label_fv))
+    .join(relative_score, pw.left.argmax_id == relative_score.id)
+    .select(relative_score.food_item, relative_score.label, relative_score.label_fv)
+)
+```
+
+```python ndarray — collect into NumPy array
+import pathway as pw
+
+result = poll.groupby(poll.food_item).reduce(
+    poll.food_item,
+    votes_array=pw.reducers.ndarray(poll.vote),
+)
+```
+
+</CodeGroup>
+
+## Global reduce (no grouping)
+
+Call `.reduce()` directly on a table (without `.groupby()`) to aggregate the entire table into a single row. This is equivalent to `groupby()` with no columns — all rows belong to one group:
+
+```python
+# Find the latest timestamp across the entire table
+latest = poll.groupby().reduce(
+    time=pw.reducers.max(poll.time)
+)
+```
+
+You can also call `.reduce()` directly on a table object:
+
+```python
+totals = poll.reduce(
+    total_votes=pw.reducers.sum(poll.vote),
+    items=pw.reducers.count(),
+)
+```
+
+## Auto-generated IDs
+
+`groupby(*C).reduce(...)` guarantees a unique row per unique tuple of values in `C`. Pathway uses this guarantee to generate a deterministic ID for each output row — the same combination of grouping-key values will always produce the same ID. This means you can join the output of a `groupby().reduce()` against a table that uses the same keys as a foreign key reference:
+
+```python
+queries = pw.debug.table_from_markdown("""
+    | food_item | label
+  1 | tomato    | fruit
+  2 | pepper    | vegetable
+""").with_id_from(pw.this.food_item, pw.this.label)
+
+# The IDs of queries match the IDs of aggregated because both are keyed by (food_item, label)
+result = queries.join(aggregated, queries.id == aggregated.id, id=queries.id).select(
+    queries.food_item, aggregated.total_votes
+)
+```
+
+## Removing duplicates
+
+A common use of `groupby().reduce()` is deduplication — selecting the unique set of values for a combination of columns:
+
+```python
+unique_pairs = poll.groupby(poll.food_item, poll.label).reduce(
+    poll.food_item, poll.label
+)
+```
+
+## Mixing grouping columns and reducers in expressions
+
+Grouping columns can be used freely inside reducer expressions passed to `reduce`. The example below builds a per-group note string that combines a grouping column value with reduced values:
+
+```python
+def make_note(label: str, total_votes: int, total_fv: float) -> str:
+    return f"{label} got {total_votes} votes, fractional total={round(total_fv, 2)}"
+
+result = poll.groupby(poll.food_item, poll.label).reduce(
+    poll.food_item,
+    note=pw.apply(
+        make_note,
+        poll.label,
+        pw.reducers.sum(poll.vote),
+        pw.reducers.sum(poll.fractional_vote),
+    ),
+)
+```
+
+## Custom stateful reducers
+
+When the built-in reducers are insufficient, you can implement your own by subclassing `pw.BaseCustomAccumulator`. The accumulator defines three required methods:
+
+- `from_row(row)` — construct an accumulator from a single row's values
+- `update(other)` — merge two accumulators
+- `compute_result()` — produce the final output value
+
+An optional `retract(other)` method handles negative updates (row deletions) efficiently. Without it, Pathway recomputes the accumulator from scratch on every deletion.
+
+```python
+class StdDevAccumulator(pw.BaseCustomAccumulator):
+    def __init__(self, cnt, sum, sum_sq):
+        self.cnt = cnt
+        self.sum = sum
+        self.sum_sq = sum_sq
+
+    @classmethod
+    def from_row(cls, row):
+        [val] = row
+        return cls(1, val, val**2)
+
+    def update(self, other):
+        self.cnt += other.cnt
+        self.sum += other.sum
+        self.sum_sq += other.sum_sq
+
+    def retract(self, other):
+        self.cnt -= other.cnt
+        self.sum -= other.sum
+        self.sum_sq -= other.sum_sq
+
+    def compute_result(self) -> float:
+        mean = self.sum / self.cnt
+        mean_sq = self.sum_sq / self.cnt
+        return mean_sq - mean**2
+
+
+stddev = pw.reducers.udf_reducer(StdDevAccumulator)
+
+temperature_data = pw.debug.table_from_markdown("""
+  date       | temperature
+  2023-06-06 |        28.0
+  2023-06-07 |        23.1
+  2023-06-08 |        24.5
+  2023-06-09 |        26.0
+""")
+
+stats = temperature_data.reduce(
+    avg=pw.reducers.avg(pw.this.temperature),
+    stddev=stddev(pw.this.temperature),
+)
+
+pw.debug.compute_and_print(stats)
+```
+
+<Tip>
+  Implementing `retract` is strongly recommended for streaming workloads where rows can be deleted or updated. Without it, every deletion triggers a full recomputation of the accumulator from all remaining rows.
+</Tip>
+
+`pw.reducers.stateful_many` is an alternative for more complex patterns where you need to process multiple rows simultaneously in a single accumulator update. See the [reducers API reference](https://pathway.com/developers/api-docs/reducers) for details.

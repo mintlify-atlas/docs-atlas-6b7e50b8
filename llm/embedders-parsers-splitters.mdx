@@ -1,0 +1,412 @@
+---
+title: "Document processing: parse, split, and embed text"
+description: "Parse documents with UnstructuredParser or DoclingParser, split into token chunks, embed with OpenAI or SentenceTransformers, and rerank results for precision."
+---
+
+Every RAG pipeline needs a document-processing stage that converts raw files into indexed, semantically searchable chunks. Pathway's LLM xpack provides purpose-built UDFs for each step: parsers extract text from raw bytes, splitters divide long text into token-bounded chunks, embedders compute dense vector representations, and rerankers re-score retrieved documents for finer relevance ordering. Each component is a Pathway UDF that you can apply to any column in a Pathway table and chain together in a pipeline.
+
+<Tabs>
+  <Tab title="Parsers">
+
+    ## Parsers
+
+    Parsers convert raw file bytes into a list of `(text, metadata)` tuples. The metadata dictionary contains information like file path, page number, element type, and any other attributes returned by the underlying parsing library.
+
+    ### Available parsers
+
+    | Parser | Input | Description |
+    |---|---|---|
+    | `Utf8Parser` | Plain text | Decodes UTF-8 bytes to string. No dependencies. |
+    | `UnstructuredParser` | Text, PDF, HTML, DOCX, and more | Uses the [Unstructured](https://unstructured.io/) library. Fast and broadly compatible. |
+    | `DoclingParser` | PDF, DOCX | Uses [Docling](https://github.com/DS4SD/docling). Best for PDFs with tables and images. |
+    | `PypdfParser` | PDF | Lightweight text-only PDF extraction with optional cleanup. |
+    | `ImageParser` | PNG, JPG | Sends images to a multimodal LLM and returns a text description. |
+    | `SlideParser` | PPTX, PDF slides | Converts slides to images then describes each with a vision LLM. |
+    | `PaddleOCRParser` | PDF, images | OCR using PaddleOCR's `PPStructureV3` pipeline. Requires `paddlepaddle`. |
+
+    ### UnstructuredParser
+
+    `UnstructuredParser` is the default choice for most use cases. It handles PDFs, Word documents, HTML, Markdown, plain text, and [many other formats](https://docs.unstructured.io/open-source/introduction/supported-file-types).
+
+    ```python
+    from pathway.xpacks.llm.parsers import UnstructuredParser
+
+    parser = UnstructuredParser(
+        chunking_mode="by_title",
+        chunking_kwargs={
+            "max_characters": 3000,      # hard character limit per chunk
+            "new_after_n_chars": 2000,   # soft target — break at the next boundary
+        },
+    )
+
+    # Apply to a table of raw files
+    documents = files.select(elements=parser(pw.this.data))
+    documents = documents.flatten(pw.this.elements)
+    documents = documents.select(
+        text=pw.this.elements[0],
+        metadata=pw.this.elements[1],
+    )
+    ```
+
+    #### Chunking modes
+
+    | Mode | Description |
+    |---|---|
+    | `"by_title"` | Splits at section headings and page breaks. Produces semantically coherent chunks. Recommended for most documents. |
+    | `"basic"` | Splits purely by character count (`max_characters`). No structural awareness. |
+    | `"elements"` | Preserves Unstructured's element boundaries (`Title`, `NarrativeText`, `ListItem`, etc.). Best for simple structured text. |
+    | `"paged"` | Aggregates all elements on a page into one chunk. Useful when pages are natural units. |
+    | `"single"` | Returns the entire document as one chunk. Use this before applying a Pathway-level splitter. |
+
+    <Note>
+      Unstructured chunking uses character counts, not token counts. If you need precise token-budget control, use `chunking_mode="single"` and apply `TokenCountSplitter` afterwards.
+    </Note>
+
+    ### DoclingParser
+
+    `DoclingParser` is the best choice for PDFs with tables and embedded images. It uses the Docling library's layout analysis to produce structure-aware chunks that never split a table across boundaries.
+
+    ```python
+    from pathway.xpacks.llm.parsers import DoclingParser
+    from pathway.xpacks.llm.llms import OpenAIChat
+
+    multimodal_llm = OpenAIChat(model="gpt-4o-mini")
+
+    parser = DoclingParser(
+        image_parsing_strategy="llm",   # describe images with the LLM
+        multimodal_llm=multimodal_llm,
+        pdf_pipeline_options={
+            "do_formula_enrichment": True,
+            "image_scale": 1.5,
+        },
+    )
+    ```
+
+    Set `table_parsing_strategy="llm"` to send table images to a multimodal LLM for richer extraction. Set it to `"docling"` to use Docling's built-in OCR. Set it to `None` to skip tables.
+
+    By default, `DoclingParser` enables structure-aware chunking. Disable it with `chunk=False` if you want to apply a different splitter.
+
+    ### Applying a parser to a table
+
+    All parsers follow the same calling convention:
+
+    ```python
+    import pathway as pw
+
+    files = pw.io.fs.read("./data/", format="binary", with_metadata=True)
+
+    # Parser returns a list of (text, metadata) tuples per row
+    parsed = files.select(elements=parser(pw.this.data))
+
+    # Flatten the list: each (text, metadata) pair becomes its own row
+    parsed = parsed.flatten(pw.this.elements)
+    parsed = parsed.select(
+        text=pw.this.elements[0],
+        metadata=pw.this.elements[1],
+    )
+    ```
+
+  </Tab>
+
+  <Tab title="Splitters">
+
+    ## Splitters
+
+    Splitters divide long text into smaller chunks suitable for embedding. Shorter, focused chunks generally produce better retrieval accuracy than long passages. Each splitter returns a list of `(text, metadata)` tuples, preserving and propagating the original metadata to every chunk it creates.
+
+    ### TokenCountSplitter
+
+    `TokenCountSplitter` is the primary splitter for working with OpenAI embedding and generation models. It uses [tiktoken](https://github.com/openai/tiktoken) to measure chunk length in tokens and tries to break at sentence boundaries (`.`, `?`, `!`, `\n`) rather than mid-sentence.
+
+    ```python
+    from pathway.xpacks.llm.splitters import TokenCountSplitter
+
+    splitter = TokenCountSplitter(
+        min_tokens=100,             # minimum tokens per chunk
+        max_tokens=500,             # maximum tokens per chunk
+        encoding_name="cl100k_base",  # tiktoken encoding; cl100k_base is used by gpt-4 and text-embedding-3-*
+    )
+
+    # Apply to a column of text strings
+    chunks = documents.select(chunks=splitter(pw.this.text))
+    chunks = chunks.flatten(pw.this.chunks)
+    chunks = chunks.select(
+        text=pw.this.chunks[0],
+        metadata=pw.this.chunks[1],
+    )
+    ```
+
+    #### Parameters
+
+    | Parameter | Default | Description |
+    |---|---|---|
+    | `min_tokens` | `50` | Minimum number of tokens. Chunks shorter than this are merged with the next. |
+    | `max_tokens` | `500` | Hard upper limit. The splitter always breaks before this boundary. |
+    | `encoding_name` | `"cl100k_base"` | tiktoken encoding name. `cl100k_base` is compatible with all `text-embedding-3-*` and `gpt-4*` models. |
+
+    All three parameters can be overridden at call time: `splitter(pw.this.text, max_tokens=200)`.
+
+    ### RecursiveSplitter
+
+    `RecursiveSplitter` iterates through a list of separators from most specific to least specific, splitting at the first separator that produces chunks below `chunk_size`. It wraps LangChain's `RecursiveCharacterTextSplitter`.
+
+    ```python
+    from pathway.xpacks.llm.splitters import RecursiveSplitter
+
+    splitter = RecursiveSplitter(
+        chunk_size=400,
+        chunk_overlap=50,
+        separators=["\n#", "\n##", "\n\n", "\n", " "],  # Markdown headings first
+        model_name="gpt-4o-mini",  # uses tiktoken for this model
+    )
+    ```
+
+    Use `chunk_overlap` to create overlapping windows — useful when answers might span chunk boundaries, at the cost of more chunks to embed and retrieve.
+
+    ### Chaining DoclingParser with TokenCountSplitter
+
+    `DoclingParser` produces structure-aware chunks of variable size. If you need uniform token budgets on top of that, apply `TokenCountSplitter` after:
+
+    ```python
+    from pathway.xpacks.llm.parsers import DoclingParser
+    from pathway.xpacks.llm.splitters import TokenCountSplitter
+
+    parser = DoclingParser()          # structure-aware chunking
+    splitter = TokenCountSplitter(    # then enforce token budget
+        min_tokens=50,
+        max_tokens=400,
+    )
+
+    # In a DocumentStore, pass both:
+    store = DocumentStore(
+        docs=documents,
+        retriever_factory=retriever_factory,
+        parser=parser,
+        splitter=splitter,
+    )
+    ```
+
+  </Tab>
+
+  <Tab title="Embedders">
+
+    ## Embedders
+
+    Embedders convert text into dense numerical vectors. The resulting vectors are stored in the index and used to compute similarity scores at query time. Each embedder is a `pw.UDF` that accepts a text column and returns a vector column.
+
+    ### OpenAIEmbedder
+
+    ```python
+    import os
+    import pathway as pw
+    from pathway.xpacks.llm.embedders import OpenAIEmbedder
+
+    embedder = OpenAIEmbedder(
+        model="text-embedding-3-small",  # default
+        api_key=os.environ["OPENAI_API_KEY"],
+    )
+
+    embeddings = documents.select(embedding=embedder(pw.this.text))
+    ```
+
+    The default model is `text-embedding-3-small`. Other available models include `text-embedding-3-large` and `text-embedding-ada-002`.
+
+    ### LiteLLMEmbedder
+
+    `LiteLLMEmbedder` routes through [LiteLLM](https://docs.litellm.ai/docs/embedding/supported_embedding) and supports any provider it does — including Cohere, Mistral, Vertex AI, and Bedrock.
+
+    ```python
+    from pathway.xpacks.llm.embedders import LiteLLMEmbedder
+
+    embedder = LiteLLMEmbedder(
+        model="text-embedding-3-small",
+        api_key=os.environ["OPENAI_API_KEY"],
+    )
+    ```
+
+    ### SentenceTransformerEmbedder
+
+    `SentenceTransformerEmbedder` runs a Hugging Face Sentence Transformer model locally — no API key required. Choose any model from the [SBERT pretrained models list](https://www.sbert.net/docs/sentence_transformer/pretrained_models.html).
+
+    ```python
+    from pathway.xpacks.llm.embedders import SentenceTransformerEmbedder
+
+    embedder = SentenceTransformerEmbedder(model="intfloat/e5-large-v2")
+
+    t = pw.debug.table_from_markdown(
+        """
+        txt
+        Pathway is a real-time data framework.
+        """
+    )
+    result = t.select(embedding=embedder(pw.this.txt))
+    ```
+
+    ### GeminiEmbedder
+
+    ```python
+    from pathway.xpacks.llm.embedders import GeminiEmbedder
+
+    embedder = GeminiEmbedder(
+        model="models/text-embedding-004",
+        api_key=os.environ["GEMINI_API_KEY"],
+    )
+    ```
+
+    ### Async configuration
+
+    `OpenAIEmbedder` and `LiteLLMEmbedder` are async and accept the same concurrency and retry parameters as the chat wrappers:
+
+    ```python
+    embedder = OpenAIEmbedder(
+        model="text-embedding-3-small",
+        api_key=os.environ["OPENAI_API_KEY"],
+        capacity=20,
+        retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(
+            max_retries=4, initial_delay=500, backoff_factor=2
+        ),
+        cache_strategy=pw.udfs.DefaultCache(),
+    )
+    ```
+
+  </Tab>
+
+  <Tab title="Rerankers">
+
+    ## Rerankers
+
+    Initial vector retrieval condenses each document's meaning into a single embedding vector, which can miss nuanced relevance signals. Rerankers address this by re-scoring each retrieved `(query, document)` pair more carefully. This is a second-stage filter: retrieve a broad set of candidates (e.g., `k=20`), then rerank and keep only the top few.
+
+    ### LLMReranker
+
+    `LLMReranker` sends each `(query, document)` pair to an LLM and asks it to rate relevance from 1 to 5.
+
+    ```python
+    import pathway as pw
+    import pandas as pd
+    from pathway.xpacks.llm import rerankers, llms
+
+    docs = [
+        {"text": "John drinks coffee"},
+        {"text": "Someone drinks tea"},
+        {"text": "Nobody drinks cola"},
+    ]
+    query = "What does John drink?"
+
+    df = pd.DataFrame({"docs": docs, "prompt": query})
+    input_table = pw.debug.table_from_pandas(df)
+
+    chat = llms.OpenAIChat(
+        model="gpt-4o-mini",
+        response_format={"type": "json_object"},
+    )
+    reranker = rerankers.LLMReranker(llm=chat)
+
+    result = input_table.select(
+        rank=reranker(pw.this.docs["text"], pw.this.prompt)
+    )
+    ```
+
+    ### CrossEncoderReranker
+
+    `CrossEncoderReranker` uses a cross-encoder model from `sentence_transformers` to compute a relevance score for each pair. Cross-encoders attend to both query and document jointly, making them more accurate than bi-encoder similarity.
+
+    ```python
+    import torch
+    from pathway.xpacks.llm import rerankers
+
+    reranker = rerankers.CrossEncoderReranker(
+        model_name="cross-encoder/ms-marco-MiniLM-L-6-v2",
+        default_activation_function=torch.nn.Sigmoid(),  # outputs in [0, 1]
+    )
+
+    result = input_table.select(
+        rank=reranker(pw.this.docs["text"], pw.this.prompt),
+        text=pw.this.docs["text"],
+    )
+    ```
+
+    ### EncoderReranker
+
+    `EncoderReranker` measures semantic similarity between query and document embeddings using a `SentenceTransformer` encoder. It is faster than cross-encoders but less accurate.
+
+    ```python
+    from pathway.xpacks.llm import rerankers
+
+    reranker = rerankers.EncoderReranker(model_name="all-mpnet-base-v2")
+
+    result = input_table.select(
+        rank=reranker(pw.this.docs["text"], pw.this.prompt),
+        text=pw.this.docs["text"],
+    )
+    ```
+
+    ### rerank_topk_filter
+
+    After computing reranker scores, use `rerank_topk_filter` to keep only the top-`k` documents per query. It accepts a list of documents and a list of scores (produced by reducing per-row scores into lists) and returns the filtered `(docs, scores)` tuple.
+
+    ```python
+    from pathway.xpacks.llm.rerankers import rerank_topk_filter
+
+    # Collect per-row docs and scores into lists
+    aggregated = scored_table.reduce(
+        doc_list=pw.reducers.tuple(pw.this.docs),
+        score_list=pw.reducers.tuple(pw.this.rank),
+    )
+
+    # Keep top 3
+    filtered = aggregated.select(
+        top=rerank_topk_filter(pw.this.doc_list, pw.this.score_list, k=3)
+    )
+    top_docs = filtered.select(
+        docs=pw.this.top[0],
+        scores=pw.this.top[1],
+    )
+    ```
+
+  </Tab>
+</Tabs>
+
+## Full pipeline: parse → split → embed → index
+
+This example shows how all four components chain together inside a `DocumentStore`:
+
+```python
+import os
+import pathway as pw
+from pathway.stdlib.indexing.nearest_neighbors import BruteForceKnnFactory
+from pathway.xpacks.llm.document_store import DocumentStore
+from pathway.xpacks.llm.embedders import OpenAIEmbedder
+from pathway.xpacks.llm.parsers import UnstructuredParser
+from pathway.xpacks.llm.splitters import TokenCountSplitter
+
+# Source
+files = pw.io.fs.read("./data/", format="binary", with_metadata=True)
+
+# Stage 1: parse raw bytes into text chunks
+parser = UnstructuredParser(
+    chunking_mode="by_title",
+    chunking_kwargs={"max_characters": 3000, "new_after_n_chars": 2000},
+)
+
+# Stage 2: split into token-bounded chunks
+splitter = TokenCountSplitter(
+    min_tokens=100,
+    max_tokens=500,
+    encoding_name="cl100k_base",
+)
+
+# Stage 3: embed and index
+embedder = OpenAIEmbedder(api_key=os.environ["OPENAI_API_KEY"])
+retriever_factory = BruteForceKnnFactory(embedder=embedder)
+
+# DocumentStore wires all stages together
+store = DocumentStore(
+    docs=files,
+    retriever_factory=retriever_factory,
+    parser=parser,
+    splitter=splitter,
+)
+```
+
+Pass this `store` to `BaseRAGQuestionAnswerer` or `DocumentStoreServer` for a fully running question-answering or retrieval service. See the [RAG pipelines](/llm/rag-pipelines) and [DocumentStore](/llm/document-store) pages for the next steps.

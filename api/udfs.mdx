@@ -1,0 +1,406 @@
+---
+title: "pw.udf — user-defined functions and transformers"
+description: "Reference for pw.udf, pw.apply, pw.AsyncTransformer, and related tools for applying custom Python logic to Pathway streaming tables."
+---
+
+Pathway's UDF system lets you bring arbitrary Python logic — synchronous or asynchronous — into a streaming pipeline. A UDF (user-defined function) is a Python callable that is applied column-wise: it receives one value per row and returns one value per row. Pathway wraps the result in a `ColumnExpression` so it can be composed with other column operations.
+
+UDFs integrate with Pathway's incremental update model: when an input row changes, the UDF is re-invoked for that row and the result is propagated downstream. Marking a UDF as `deterministic=True` lets Pathway skip re-evaluation for unchanged inputs.
+
+---
+
+## @pw.udf
+
+The primary way to define a UDF. Decorate any Python function (sync or async) with `@pw.udf` to make it callable on `ColumnExpression` values inside `.select()`, `.with_columns()`, or any other column context.
+
+Return type and argument types are inferred from Python type annotations. The decorator can be used with or without parentheses.
+
+```python
+import pathway as pw
+import asyncio
+
+# Sync UDF — used without arguments
+@pw.udf
+def concat(left: str, right: str) -> str:
+    return left + "-" + right
+
+# Sync UDF with options
+@pw.udf(deterministic=True)
+def double(x: int) -> int:
+    return x * 2
+
+# Async UDF
+@pw.udf
+async def fetch_label(key: int) -> str:
+    await asyncio.sleep(0.01)
+    return f"label_{key}"
+
+t = pw.debug.table_from_markdown('''
+age | owner | pet
+ 10 | Alice | dog
+  9 | Bob   | dog
+  8 | Alice | cat
+''')
+
+result = t.select(
+    label=concat(t.owner, t.pet),
+    doubled_age=double(t.age),
+)
+pw.debug.compute_and_print(result, include_id=False)
+# label     | doubled_age
+# Alice-dog | 20
+# Bob-dog   | 18
+# Alice-cat | 16
+```
+
+### Parameters
+
+<ParamField path="return_type" type="type | DType">
+  Explicit return type. If omitted, Pathway infers it from the function's return annotation. Providing this alongside an annotation raises a warning if they disagree.
+</ParamField>
+
+<ParamField path="deterministic" type="bool" default="False">
+  When `True`, the UDF always returns the same output for the same inputs. Pathway can then avoid re-evaluating the function for rows that have not changed. **Strongly recommended** to set to `True` for pure functions; leaving it `False` causes Pathway to memoize results until row deletion.
+</ParamField>
+
+<ParamField path="propagate_none" type="bool" default="False">
+  When `True`, the UDF is skipped entirely if any argument is `None`, and `None` is returned without calling the function.
+</ParamField>
+
+<ParamField path="executor" type="Executor" default="pw.udfs.auto_executor()">
+  Determines the execution model. Defaults to `AutoExecutor`, which picks synchronous or asynchronous execution based on whether the function is a coroutine. See [Executor types](#executor-types) below.
+</ParamField>
+
+<ParamField path="cache_strategy" type="CacheStrategy | None" default="None">
+  Optional caching strategy. See [Caching](#caching).
+</ParamField>
+
+<ParamField path="max_batch_size" type="int | None" default="None">
+  When set, the UDF receives a **list** of values per call (one list per argument) and must return a list of results of the same length. Cannot be used with `fully_async_executor`.
+</ParamField>
+
+---
+
+## pw.UDF class
+
+For stateful or configurable UDFs, subclass `pw.UDF` directly and implement `__wrapped__`:
+
+```python
+class PowerUDF(pw.UDF):
+    exponent: float
+
+    def __init__(self, exponent: float) -> None:
+        super().__init__(deterministic=True)
+        self.exponent = exponent
+
+    def __wrapped__(self, a: int, b: int) -> float:
+        return round((a * b) ** self.exponent, 2)
+
+square_root_product = PowerUDF(0.5)
+result = t.select(result=square_root_product(t.age, t.age))
+```
+
+The `__init__` parameters of `pw.UDF` mirror those of `@pw.udf`.
+
+---
+
+## pw.apply()
+
+Apply any callable to one or more column expressions without the decorator syntax. Output type is inferred from the function's return annotation.
+
+```python
+def concat(left: str, right: str) -> str:
+    return left + right
+
+result = t.select(label=pw.apply(concat, t.owner, t.pet))
+```
+
+<ParamField path="fun" type="Callable" required>
+  The function to apply.
+</ParamField>
+
+<ParamField path="*args" type="ColumnExpression | Value" required>
+  Column expressions or scalar values to pass as arguments, in order.
+</ParamField>
+
+---
+
+## pw.apply_with_type()
+
+Like `pw.apply()`, but the return type is provided explicitly rather than inferred from annotations. Use this for lambdas or functions without return annotations.
+
+```python
+result = t.select(
+    label=pw.apply_with_type(
+        lambda owner, pet: owner + "-" + pet,
+        str,
+        t.owner, t.pet,
+    )
+)
+```
+
+<ParamField path="fun" type="Callable" required>
+  The function to apply.
+</ParamField>
+
+<ParamField path="ret_type" type="type | DType" required>
+  The explicit return type of the function.
+</ParamField>
+
+<ParamField path="*args" type="ColumnExpression | Value" required>
+  Column expressions or scalar values.
+</ParamField>
+
+---
+
+## pw.apply_async()
+
+Apply an async function to column expressions using the async executor. The function can be a coroutine or a regular function (which is wrapped to run in an `asyncio` executor thread pool).
+
+```python
+async def slow_lookup(key: int) -> str:
+    await asyncio.sleep(0.1)
+    return f"result_{key}"
+
+result = t.select(val=pw.apply_async(slow_lookup, t.age))
+```
+
+---
+
+## Executor types
+
+The `executor` parameter controls how and when the UDF is invoked.
+
+### `pw.udfs.auto_executor()`
+
+The default. Automatically selects synchronous or asynchronous execution depending on whether the function is a coroutine. No manual configuration needed.
+
+### `pw.udfs.sync_executor()`
+
+Forces synchronous execution. Raises an error if applied to a coroutine.
+
+```python
+@pw.udf(executor=pw.udfs.sync_executor())
+def mul(a: int, b: int) -> int:
+    return a * b
+```
+
+### `pw.udfs.async_executor(*, capacity=None, timeout=None, retry_strategy=None)`
+
+Asynchronous execution within a single batch. All rows in a processing-time batch are dispatched concurrently; the next batch waits for all to complete.
+
+```python
+@pw.udf(
+    executor=pw.udfs.async_executor(
+        capacity=10,
+        timeout=5.0,
+        retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(max_retries=3),
+    )
+)
+async def call_api(text: str) -> str:
+    ...
+```
+
+<ParamField path="capacity" type="int | None" default="None">
+  Maximum number of concurrent calls within a batch. `None` means unlimited.
+</ParamField>
+
+<ParamField path="timeout" type="float | None" default="None">
+  Maximum seconds to wait per call. Applies per-retry when combined with `retry_strategy`.
+</ParamField>
+
+<ParamField path="retry_strategy" type="AsyncRetryStrategy | None" default="None">
+  Retry policy for failed calls. See [Retry strategies](#retry-strategies).
+</ParamField>
+
+### `pw.udfs.fully_async_executor(*, capacity=None, timeout=None, retry_strategy=None, autocommit_duration_ms=1500)`
+
+Fully non-blocking asynchronous execution. Unlike `async_executor`, processing of later batches is not blocked by in-flight calls from earlier batches. While a call is pending, the column holds a special `Pending` sentinel value with type `Future[T]`. Use `table.await_futures()` to filter out pending rows and unwrap results.
+
+```python
+@pw.udf(executor=pw.udfs.fully_async_executor())
+async def slow_embed(text: str) -> list[float]:
+    ...  # call an embedding service
+
+result = t.with_columns(embedding=slow_embed(t.text))
+# result.schema: embedding has type Future[list[float]]
+
+ready = result.await_futures()
+# ready.schema: embedding has type list[float]
+```
+
+<ParamField path="autocommit_duration_ms" type="int | None" default="1500">
+  How often (in milliseconds) the engine auto-commits pending results. Controls result latency.
+</ParamField>
+
+---
+
+## Retry strategies
+
+Retry strategies can be passed to `async_executor` or `fully_async_executor`.
+
+### `pw.udfs.ExponentialBackoffRetryStrategy(max_retries=..., initial_delay=..., backoff_factor=..., jitter=...)`
+
+Retries with exponentially increasing delays.
+
+### `pw.udfs.FixedDelayRetryStrategy(max_retries=..., delay=...)`
+
+Retries with a constant delay between attempts.
+
+### `pw.udfs.NoRetryStrategy()`
+
+Disables retries (the default when no strategy is provided).
+
+---
+
+## Caching
+
+Caching stores UDF results to avoid re-invoking the function for inputs already seen. Attach a cache strategy via `cache_strategy` in `@pw.udf` or `pw.UDF.__init__`.
+
+### `pw.udfs.DiskCache(name=None, size_limit=2**30)`
+
+Persists results to disk. Requires the `PATHWAY_PERSISTENT_STORAGE` environment variable to point to a writable directory. Multiple UDFs can share a cache by giving them the same `name`.
+
+```python
+@pw.udf(cache_strategy=pw.udfs.DiskCache(name="my_api_cache"))
+async def expensive_api_call(text: str) -> str:
+    ...
+```
+
+<ParamField path="name" type="str | None" default="None">
+  Cache name. If `None`, a name is derived from the function's module and qualified name. Each name must be unique per program run.
+</ParamField>
+
+<ParamField path="size_limit" type="int" default="2**30">
+  Maximum cache size in bytes (default 1 GiB).
+</ParamField>
+
+### `pw.udfs.InMemoryCache(max_size=None)`
+
+An in-memory LRU cache. Not persisted between runs. Good for lightweight caching within a single execution.
+
+```python
+@pw.udf(cache_strategy=pw.udfs.InMemoryCache(max_size=1000))
+def normalize(text: str) -> str:
+    return text.strip().lower()
+```
+
+<ParamField path="max_size" type="int | None" default="None">
+  Maximum number of entries to cache. `None` means unlimited.
+</ParamField>
+
+### `pw.udfs.DefaultCache()`
+
+Uses disk caching if `PATHWAY_PERSISTENT_STORAGE` is set, otherwise disables caching. Useful when you want the same code to work in both development (no persistence) and production (with persistence) without changes.
+
+---
+
+## pw.AsyncTransformer
+
+A higher-level stateful async transformer for cases where you need to manage multiple async calls per input table and want fine-grained control over lifecycle (setup, teardown, retry, caching). Subclass `pw.AsyncTransformer` and implement `invoke`.
+
+```python
+import pathway as pw
+from typing import Any
+import asyncio
+
+class OutputSchema(pw.Schema):
+    result: int
+
+class IncrementTransformer(pw.AsyncTransformer, output_schema=OutputSchema):
+    async def invoke(self, value: int) -> dict[str, Any]:
+        await asyncio.sleep(0.1)
+        return {"result": value + 1}
+
+input_table = pw.debug.table_from_markdown('''
+  | value
+1 | 42
+2 | 44
+''')
+
+transformer = IncrementTransformer(input_table=input_table)
+result = transformer.successful
+
+pw.debug.compute_and_print(result, include_id=False)
+# result
+# 43
+# 45
+```
+
+### Class attributes
+
+<ParamField path="output_schema" type="type[pw.Schema]" required>
+  The schema of the output table. Passed as a class keyword argument: `class MyTransformer(pw.AsyncTransformer, output_schema=MySchema)`.
+</ParamField>
+
+### Methods to override
+
+<ParamField path="invoke(self, **kwargs)" type="async method" required>
+  Called for each row of the input table. Keyword arguments match the column names of the input table. Should return a `dict` whose keys match `output_schema`.
+</ParamField>
+
+<ParamField path="open(self)" type="method">
+  Called once before processing begins. Use for one-time initialization (e.g., opening a connection pool).
+</ParamField>
+
+<ParamField path="close(self)" type="method">
+  Called once after processing ends. Use for cleanup.
+</ParamField>
+
+### Output tables
+
+- `transformer.successful` — rows for which `invoke` returned successfully
+- `transformer.failed` — rows for which `invoke` raised an exception
+
+### Configuration
+
+`AsyncTransformer.__init__` accepts `set_options()` options:
+
+```python
+transformer = IncrementTransformer(input_table=input_table, autocommit_duration_ms=500)
+transformer._connector.set_options(
+    capacity=5,
+    timeout=10.0,
+    retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(max_retries=3),
+)
+```
+
+---
+
+## pw.pandas_transformer
+
+A decorator that wraps a function operating on `pandas.DataFrame` objects into a Pathway transformer. Useful for applying Pandas-based transformations to streaming tables. All rows are collected into a single DataFrame and the function is called whenever any row changes.
+
+```python
+import pandas as pd
+import pathway as pw
+
+class OutputSchema(pw.Schema):
+    total: int
+
+@pw.pandas_transformer(output_schema=OutputSchema)
+def row_sum(t: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame(t.sum(axis=1), columns=["total"])
+
+input_table = pw.debug.table_from_markdown('''
+  | foo | bar
+1 |  10 | 100
+2 |  20 | 200
+3 |  30 | 300
+''')
+
+output = row_sum(input_table)
+pw.debug.compute_and_print(output, include_id=False)
+# total
+# 110
+# 220
+# 330
+```
+
+<ParamField path="output_schema" type="type[pw.Schema]" required>
+  The schema of the resulting table.
+</ParamField>
+
+<ParamField path="output_universe" type="str | int | None" default="None">
+  Index or name of the input argument whose universe (row ID set) should be used for the output. When `None`, the output can have a different universe.
+</ParamField>

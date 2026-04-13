@@ -1,0 +1,130 @@
+{
+  "projectType": "framework",
+  "projectName": "Pathway",
+  "projectDescription": "A Python ETL framework powered by a scalable Rust engine for stream processing, real-time analytics, LLM pipelines, and RAG — supporting both batch and streaming data with the same code.",
+  "theme": "palm",
+  "primaryColor": "#22a0ce",
+  "lightColor": "#e0a758",
+  "darkColor": "#c5dce3",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "core-concepts",
+              "why-pathway"
+            ]
+          },
+          {
+            "group": "Connecting to Data",
+            "pages": [
+              "connecting/connectors-overview",
+              "connecting/schema-and-types",
+              "connecting/streaming-vs-batch"
+            ]
+          },
+          {
+            "group": "Transforming Data",
+            "pages": [
+              "transforming/table-operations",
+              "transforming/joins",
+              "transforming/groupby-reduce",
+              "transforming/temporal-windows",
+              "transforming/user-defined-functions"
+            ]
+          },
+          {
+            "group": "AI & LLM Pipelines",
+            "pages": [
+              "llm/overview",
+              "llm/rag-pipelines",
+              "llm/document-store",
+              "llm/embedders-parsers-splitters"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deployment/docker",
+              "deployment/cloud",
+              "deployment/persistence",
+              "deployment/monitoring"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/table",
+              "api/schema",
+              "api/reducers",
+              "api/udfs"
+            ]
+          },
+          {
+            "group": "Connectors",
+            "pages": [
+              "api/connectors-io",
+              "api/connectors-kafka",
+              "api/connectors-databases"
+            ]
+          },
+          {
+            "group": "LLM Xpack",
+            "pages": [
+              "api/llm-llms",
+              "api/llm-embedders",
+              "api/llm-parsers",
+              "api/llm-vector-store"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Unified batch and streaming processing with the same Python code",
+    "Scalable Rust engine with Differential Dataflow for incremental computation",
+    "350+ built-in connectors including Kafka, PostgreSQL, S3, GDrive, SharePoint, and Airbyte",
+    "Stateful operations: joins, windowing, groupby, temporal joins",
+    "LLM xpack for RAG pipelines, document stores, embedders, parsers, and rerankers",
+    "Persistence and backfilling for fault-tolerant pipelines",
+    "Docker and Kubernetes deployment with OpenTelemetry monitoring",
+    "Exactly-once consistency (enterprise) and at-least-once (free tier)",
+    "MCP server integration for LLM tool use",
+    "Native integrations with LangChain, LlamaIndex, Milvus, and Redpanda"
+  ],
+  "publicApiSurface": [
+    "pw.Table",
+    "pw.Schema",
+    "pw.run() / pw.run_all()",
+    "pw.io.* (csv, kafka, postgres, s3, gdrive, http, jsonlines, ...)",
+    "pw.reducers (sum, count, min, max, any, sorted_tuple, ...)",
+    "pw.temporal (windowby, interval_join, asof_join, windows)",
+    "pw.udf / pw.UDF / pw.apply()",
+    "pw.join / pw.join_inner / pw.join_left / pw.join_outer / pw.join_right",
+    "pw.groupby()",
+    "pw.iterate()",
+    "pw.sql()",
+    "pw.persistence.Backend",
+    "pw.xpacks.llm.llms (OpenAIChat, LiteLLMChat, ...)",
+    "pw.xpacks.llm.embedders (OpenAIEmbedder, LiteLLMEmbedder, ...)",
+    "pw.xpacks.llm.parsers (UnstructuredParser, DoclingParser, ...)",
+    "pw.xpacks.llm.splitters (TokenCountSplitter)",
+    "pw.xpacks.llm.vector_store (VectorStoreServer)",
+    "pw.xpacks.llm.document_store (DocumentStore, DocumentStoreServer)",
+    "pw.xpacks.llm.question_answering (BaseRAGQuestionAnswerer, AdaptiveRAGQuestionAnswerer)",
+    "pw.xpacks.llm.rerankers (LLMReranker, CrossEncoderReranker, EncoderReranker)",
+    "pw.debug.table_from_pandas() / pw.debug.compute_and_print()",
+    "pw.set_license_key()"
+  ]
+}

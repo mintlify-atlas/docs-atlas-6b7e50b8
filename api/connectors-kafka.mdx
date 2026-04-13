@@ -1,0 +1,230 @@
+---
+title: "pw.io.kafka and Redpanda connector reference"
+description: "Reference for Pathway's Kafka and Redpanda streaming connectors, covering rdkafka settings, format options, read and write operations, and authentication."
+---
+
+Pathway's Kafka connector is built on top of `librdkafka` and supports all Kafka-compatible brokers, including Confluent Cloud, Amazon MSK, and Redpanda. The connector reads from and writes to Kafka topics as part of a live Pathway dataflow — every message that arrives is processed incrementally without restarts. All connection parameters are passed via the `rdkafka_settings` dictionary, which maps directly to [librdkafka configuration keys](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md).
+
+## pw.io.kafka.read
+
+```
+pw.io.kafka.read(
+    rdkafka_settings,
+    topic,
+    *,
+    schema=None,
+    mode="streaming",
+    format="raw",
+    schema_registry_settings=None,
+    autocommit_duration_ms=1500,
+    json_field_paths=None,
+    autogenerate_key=False,
+    with_metadata=False,
+    start_from_timestamp_ms=None,
+    parallel_readers=None,
+    name=None,
+    max_backlog_size=None,
+)
+```
+
+<ParamField path="rdkafka_settings" type="dict" required>
+  Connection settings using librdkafka key names. Commonly used keys:
+
+  - `bootstrap.servers` — comma-separated list of broker addresses
+  - `group.id` — consumer group identifier
+  - `auto.offset.reset` — `"beginning"` or `"end"` or `"latest"`
+  - `security.protocol` — `"plaintext"`, `"ssl"`, `"sasl_plaintext"`, or `"sasl_ssl"`
+  - `sasl.mechanism` — `"PLAIN"`, `"SCRAM-SHA-256"`, `"SCRAM-SHA-512"`, or `"GSSAPI"`
+  - `sasl.username` / `sasl.password` — credentials for SASL authentication
+</ParamField>
+
+<ParamField path="topic" type="str | list[str]" required>
+  Topic name or list of topic names to consume from.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]">
+  Schema class defining column names and types. Required when `format="json"`.
+</ParamField>
+
+<ParamField path="mode" type="str" default="streaming">
+  `"streaming"` continuously processes new messages. `"static"` reads messages available at startup and stops.
+</ParamField>
+
+<ParamField path="format" type="str" default="raw">
+  Message deserialization format:
+
+  - `"raw"` — payload and key returned as bytes in `data` and `key` columns
+  - `"plaintext"` — payload and key decoded as UTF-8 strings
+  - `"json"` — payload parsed as JSON; columns come from `schema`
+  - `"avro"` — payload deserialized using Confluent Schema Registry (requires `schema_registry_settings`)
+</ParamField>
+
+<ParamField path="schema_registry_settings" type="SchemaRegistrySettings">
+  Settings for Confluent Schema Registry, required when `format="avro"`.
+</ParamField>
+
+<ParamField path="autocommit_duration_ms" type="int" default="1500">
+  Maximum milliseconds between commits to Pathway's computation graph.
+</ParamField>
+
+<ParamField path="json_field_paths" type="dict[str, str]">
+  Maps column names to JSON Pointer (RFC 6901) paths for extracting nested fields from JSON payloads. Example: `{"score": "/result/score"}`.
+</ParamField>
+
+<ParamField path="with_metadata" type="bool" default="false">
+  When `True`, adds a `_metadata` JSON column containing `timestamp_millis`, `topic`, `partition`, `offset`, and `headers`.
+</ParamField>
+
+<ParamField path="start_from_timestamp_ms" type="int">
+  If set, consumption starts from messages at or after this UNIX timestamp in milliseconds.
+</ParamField>
+
+<ParamField path="parallel_readers" type="int">
+  Number of parallel reader workers. Defaults to `min(pathway_threads, total_partitions)`.
+</ParamField>
+
+<ParamField path="name" type="str">
+  Unique connector name used in logs, monitoring, and persistence snapshots.
+</ParamField>
+
+### Simple read helper
+
+For development or unauthenticated brokers, use `pw.io.kafka.simple_read`:
+
+```python
+import pathway as pw
+
+t = pw.io.kafka.simple_read("localhost:9092", "my-topic", format="json", schema=MySchema)
+```
+
+This generates a random `group.id` and reads from the beginning of the topic by default. Pass `read_only_new=True` to start from the end.
+
+---
+
+## pw.io.kafka.write
+
+```
+pw.io.kafka.write(
+    table,
+    rdkafka_settings,
+    topic_name,
+    *,
+    format="json",
+    schema_registry_settings=None,
+    subject=None,
+    delimiter=",",
+    key=None,
+    value=None,
+    headers=None,
+    name=None,
+    sort_by=None,
+)
+```
+
+<ParamField path="table" type="pw.Table" required>
+  The table to write to Kafka.
+</ParamField>
+
+<ParamField path="rdkafka_settings" type="dict" required>
+  Producer connection settings using librdkafka key names.
+</ParamField>
+
+<ParamField path="topic_name" type="str | ColumnReference" required>
+  Target topic name, or a column reference whose value determines the topic per row.
+</ParamField>
+
+<ParamField path="format" type="str" default="json">
+  Serialization format: `"json"`, `"dsv"`, `"plaintext"`, or `"raw"`.
+</ParamField>
+
+<ParamField path="key" type="ColumnReference">
+  Column to use as the Kafka message key. Defaults to the internal row key.
+</ParamField>
+
+<ParamField path="value" type="ColumnReference">
+  Column to use as the message value for `"plaintext"` or `"raw"` formats.
+</ParamField>
+
+<ParamField path="headers" type="Iterable[ColumnReference]">
+  Columns to include as Kafka message headers.
+</ParamField>
+
+Every produced message includes two Pathway-managed headers: `pathway_time` (logical commit time as a UTF-8 string) and `pathway_diff` (`"1"` for insertion, `"-1"` for deletion).
+
+---
+
+## Complete example
+
+```python
+import os
+import pathway as pw
+
+rdkafka_settings = {
+    "bootstrap.servers": "localhost:9092",
+    "security.protocol": "sasl_ssl",
+    "sasl.mechanism": "PLAIN",
+    "sasl.username": os.environ["KAFKA_USERNAME"],
+    "sasl.password": os.environ["KAFKA_PASSWORD"],
+    "group.id": "pathway-consumer-group",
+    "auto.offset.reset": "beginning",
+}
+
+class EventSchema(pw.Schema):
+    user_id: str
+    action: str
+    timestamp: int
+
+# Read from Kafka
+events = pw.io.kafka.read(
+    rdkafka_settings,
+    topic="user-events",
+    schema=EventSchema,
+    format="json",
+)
+
+# Transform
+enriched = events.select(
+    pw.this.user_id,
+    pw.this.action,
+    pw.this.timestamp,
+    processed=True,
+)
+
+# Write results back to Kafka
+producer_settings = {
+    "bootstrap.servers": "localhost:9092",
+    "security.protocol": "sasl_ssl",
+    "sasl.mechanism": "PLAIN",
+    "sasl.username": os.environ["KAFKA_USERNAME"],
+    "sasl.password": os.environ["KAFKA_PASSWORD"],
+}
+
+pw.io.kafka.write(enriched, producer_settings, "processed-events", format="json")
+
+pw.run()
+```
+
+---
+
+## pw.io.redpanda
+
+Redpanda is API-compatible with Kafka. Use `pw.io.redpanda.read` and `pw.io.redpanda.write` with the same parameters as the Kafka connector — just point `bootstrap.servers` at your Redpanda broker.
+
+```python
+rdkafka_settings = {
+    "bootstrap.servers": "redpanda-broker:9092",
+    "group.id": "my-group",
+    "auto.offset.reset": "beginning",
+}
+
+t = pw.io.redpanda.read(
+    rdkafka_settings,
+    topic="sensor-readings",
+    format="json",
+    schema=SensorSchema,
+)
+```
+
+<Note>
+  Redpanda does not require Zookeeper and has lower latency than standard Kafka clusters. The connector is identical to `pw.io.kafka` under the hood.
+</Note>

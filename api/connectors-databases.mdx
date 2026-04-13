@@ -1,0 +1,353 @@
+---
+title: "Database connectors: PostgreSQL, MySQL, MongoDB"
+description: "Reference for Pathway's database connectors for PostgreSQL, MySQL, and MongoDB, plus mentions of BigQuery, Elasticsearch, and DeltaLake integrations."
+---
+
+Pathway provides connectors for the most common relational and document databases. Database connectors follow the same streaming/static model as file connectors: in `"streaming"` mode the connector subscribes to change events and reflects them in the live table; in `"static"` mode it reads the current snapshot once. Output connectors write the current table state or a stream of changes depending on the `output_table_type` parameter.
+
+<Note>
+  The MongoDB and PostgreSQL CDC (change data capture) connectors require a **Pathway Scale or Enterprise** license. See [pathway.com/pricing](https://pathway.com/pricing) for details.
+</Note>
+
+---
+
+## pw.io.postgres
+
+The PostgreSQL connector uses logical replication for streaming mode and a direct query for static snapshots.
+
+### pw.io.postgres.read
+
+```
+pw.io.postgres.read(
+    postgres_settings,
+    query,
+    schema,
+    *,
+    autocommit_duration_ms=1500,
+    name=None,
+    max_backlog_size=None,
+)
+```
+
+Connection settings are passed as a dictionary with the following keys:
+
+```python
+postgres_settings = {
+    "host": "localhost",
+    "port": 5432,
+    "dbname": "mydb",
+    "user": "postgres",
+    "password": "secret",
+    "sslmode": "require",       # disable | allow | prefer | require | verify-ca | verify-full
+    "sslrootcert": "/path/to/ca.crt",  # optional
+}
+```
+
+<ParamField path="postgres_settings" type="dict" required>
+  PostgreSQL connection parameters. Supported keys: `host`, `port`, `dbname`, `user`, `password`, `sslmode`, `sslrootcert`.
+</ParamField>
+
+<ParamField path="query" type="str" required>
+  SQL query that defines the initial snapshot. For streaming mode, the connector additionally subscribes to the replication slot for ongoing changes.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]" required>
+  Schema class that maps query result columns to Pathway columns.
+</ParamField>
+
+<ParamField path="autocommit_duration_ms" type="int" default="1500">
+  Maximum milliseconds between commits.
+</ParamField>
+
+### pw.io.postgres.write
+
+```
+pw.io.postgres.write(
+    table,
+    postgres_settings,
+    table_name,
+    *,
+    max_batch_size=None,
+    snapshot_maintenance_on_output=False,
+    output_table_type="stream_of_changes",
+    primary_key=None,
+    name=None,
+    sort_by=None,
+)
+```
+
+<ParamField path="table" type="pw.Table" required>
+  The Pathway table to write.
+</ParamField>
+
+<ParamField path="postgres_settings" type="dict" required>
+  PostgreSQL connection parameters (same keys as `read`).
+</ParamField>
+
+<ParamField path="table_name" type="str" required>
+  Target table name in the PostgreSQL database.
+</ParamField>
+
+<ParamField path="output_table_type" type="str" default="stream_of_changes">
+  `"stream_of_changes"` appends rows with `time` and `diff` columns. `"snapshot"` maintains the current state, updated atomically per minibatch.
+</ParamField>
+
+<ParamField path="primary_key" type="list[ColumnReference]">
+  Columns forming the primary key, required for `"snapshot"` mode.
+</ParamField>
+
+### Example
+
+```python
+import pathway as pw
+
+pg_settings = {
+    "host": "localhost",
+    "port": 5432,
+    "dbname": "analytics",
+    "user": "pathway",
+    "password": "secret",
+}
+
+class OrderSchema(pw.Schema):
+    order_id: int
+    customer: str
+    amount: float
+
+# Read current orders + track CDC changes
+orders = pw.io.postgres.read(
+    pg_settings,
+    query="SELECT order_id, customer, amount FROM orders",
+    schema=OrderSchema,
+)
+
+# Compute running totals per customer
+totals = orders.groupby(pw.this.customer).reduce(
+    customer=pw.this.customer,
+    total=pw.reducers.sum(pw.this.amount),
+)
+
+# Write results back (snapshot mode keeps only current state)
+pw.io.postgres.write(
+    totals,
+    pg_settings,
+    table_name="customer_totals",
+    output_table_type="snapshot",
+    primary_key=[totals.customer],
+)
+
+pw.run()
+```
+
+---
+
+## pw.io.mysql
+
+MySQL write connector. Pathway currently provides only a write connector for MySQL; use another source to read MySQL data into Pathway.
+
+### pw.io.mysql.write
+
+```
+pw.io.mysql.write(
+    table,
+    connection_string,
+    table_name,
+    *,
+    max_batch_size=None,
+    init_mode="default",
+    output_table_type="stream_of_changes",
+    primary_key=None,
+    name=None,
+    sort_by=None,
+)
+```
+
+<ParamField path="table" type="pw.Table" required>
+  The Pathway table to write.
+</ParamField>
+
+<ParamField path="connection_string" type="str" required>
+  MySQL JDBC-style connection string. Example: `"mysql://user:password@localhost:3306/mydb"`.
+</ParamField>
+
+<ParamField path="table_name" type="str" required>
+  Target table name in the MySQL database.
+</ParamField>
+
+<ParamField path="init_mode" type="str" default="default">
+  Table initialization behavior:
+  - `"default"` — use the table as-is (must already exist)
+  - `"create_if_not_exists"` — create the table if it does not exist
+  - `"replace"` — drop and recreate the table
+</ParamField>
+
+<ParamField path="output_table_type" type="str" default="stream_of_changes">
+  `"stream_of_changes"` appends a log with `time` and `diff` columns. `"snapshot"` maintains current state atomically.
+</ParamField>
+
+<ParamField path="primary_key" type="list[ColumnReference]">
+  Columns forming the primary key, required for `"snapshot"` mode.
+</ParamField>
+
+### Example
+
+```python
+import pathway as pw
+
+# ... build your table t from any Pathway source ...
+
+pw.io.mysql.write(
+    t,
+    connection_string="mysql://etl_user:secret@db.example.com:3306/warehouse",
+    table_name="events_log",
+    init_mode="create_if_not_exists",
+    output_table_type="stream_of_changes",
+)
+
+pw.run()
+```
+
+---
+
+## pw.io.mongodb
+
+The MongoDB connector reads a collection as an initial snapshot and then subscribes to MongoDB's change stream for incremental updates. It maps each document's fields to Pathway columns using `schema`.
+
+<Note>
+  This is an early-access connector. The API may change in the next release. Requires a Pathway Scale or Enterprise license.
+</Note>
+
+### pw.io.mongodb.read
+
+```
+pw.io.mongodb.read(
+    connection_string,
+    database,
+    collection,
+    schema,
+    *,
+    mode="streaming",
+    autocommit_duration_ms=1500,
+    name=None,
+    max_backlog_size=None,
+)
+```
+
+<ParamField path="connection_string" type="str" required>
+  MongoDB connection URI. Example: `"mongodb://user:password@localhost:27017"`. For Atlas, use the full `mongodb+srv://...` URI.
+</ParamField>
+
+<ParamField path="database" type="str" required>
+  Database name.
+</ParamField>
+
+<ParamField path="collection" type="str" required>
+  Collection name.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]" required>
+  Schema mapping document field names to Pathway column types. Do not specify a primary key — the connector uses MongoDB's `_id` field internally.
+</ParamField>
+
+<ParamField path="mode" type="str" default="streaming">
+  `"streaming"` emits the full snapshot then subscribes to changes. `"static"` reads once.
+</ParamField>
+
+### pw.io.mongodb.write
+
+```
+pw.io.mongodb.write(
+    table,
+    connection_string,
+    database,
+    collection,
+    *,
+    max_batch_size=None,
+    name=None,
+)
+```
+
+<ParamField path="table" type="pw.Table" required>
+  The Pathway table to write.
+</ParamField>
+
+<ParamField path="connection_string" type="str" required>
+  MongoDB connection URI.
+</ParamField>
+
+<ParamField path="database" type="str" required>
+  Target database name.
+</ParamField>
+
+<ParamField path="collection" type="str" required>
+  Target collection name.
+</ParamField>
+
+### Example
+
+```python
+import pathway as pw
+
+class ArticleSchema(pw.Schema):
+    title: str
+    author: str
+    published_at: str
+
+articles = pw.io.mongodb.read(
+    connection_string="mongodb://localhost:27017",
+    database="content",
+    collection="articles",
+    schema=ArticleSchema,
+)
+
+# Reindex by a different column if needed
+articles = articles.with_id_from(articles.title)
+
+pw.run()
+```
+
+---
+
+## Other database connectors
+
+Pathway ships additional database connectors for specialized use cases.
+
+### pw.io.bigquery
+
+Write Pathway tables to Google BigQuery. Supports streaming inserts via the BigQuery Storage Write API.
+
+```python
+pw.io.bigquery.write(
+    table,
+    project_id="my-gcp-project",
+    dataset_id="analytics",
+    table_id="events",
+    service_account_credentials_file="credentials.json",
+)
+```
+
+### pw.io.elasticsearch
+
+Write Pathway tables to an Elasticsearch or OpenSearch index.
+
+```python
+pw.io.elasticsearch.write(
+    table,
+    nodes=["https://localhost:9200"],
+    index_name="pathway-docs",
+    es_params={"http_auth": ("user", "password")},
+)
+```
+
+### pw.io.deltalake
+
+Read from and write to Delta Lake tables on local disk or cloud storage.
+
+```python
+# Write a table in Delta format
+pw.io.deltalake.write(
+    table,
+    uri="s3://my-bucket/delta/events",
+    s3_region="us-east-1",
+)
+```

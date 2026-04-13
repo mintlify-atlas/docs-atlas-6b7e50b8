@@ -1,0 +1,257 @@
+---
+title: "Temporal windows: sliding, tumbling, and session"
+description: "Aggregate time-series data with sliding, tumbling, and session windows via pw.temporal.windowby. Covers interval join, asof join, and behavior configuration."
+---
+
+Pathway provides first-class support for time-series aggregation through the `windowby` function. It partitions a table's rows into temporal windows based on a time column, then reduces each window with standard reducers. The three built-in window types — session, sliding, and tumbling — cover the most common patterns in streaming analytics. All window operations are incremental: the engine updates only the windows affected by new or retracted rows.
+
+## Data setup
+
+The examples in this page use a chocolate consumption dataset:
+
+```python
+import pathway as pw
+from datetime import timedelta
+
+fmt = "%Y-%m-%dT%H:%M:%S"
+
+table = pw.debug.table_from_markdown("""
+    | time                | name            | chocolate_bars
+  0 | 2023-06-22T09:12:34 | Fudge_McChoc    | 2
+  1 | 2023-06-22T09:23:56 | Ganache_Gobbler | 2
+  2 | 2023-06-22T09:45:20 | Truffle_Muncher | 1
+  3 | 2023-06-22T09:06:30 | Fudge_McChoc    | 1
+  4 | 2023-06-22T10:11:42 | Ganache_Gobbler | 2
+  5 | 2023-06-22T10:32:55 | Truffle_Muncher | 2
+  6 | 2023-06-22T11:07:18 | Fudge_McChoc    | 3
+  7 | 2023-06-22T11:23:12 | Ganache_Gobbler | 1
+  8 | 2023-06-22T11:49:29 | Truffle_Muncher | 2
+  9 | 2023-06-22T12:03:37 | Fudge_McChoc    | 4
+ 10 | 2023-06-22T12:21:05 | Ganache_Gobbler | 3
+ 11 | 2023-06-22T13:38:44 | Truffle_Muncher | 3
+""").with_columns(time=pw.this.time.dt.strptime(fmt))
+```
+
+## `windowby` syntax
+
+```python
+table.windowby(
+    time_column,
+    window=<window_type>,
+    instance=<grouping_column>,  # optional: partition within each window
+).reduce(...)
+```
+
+The `instance` parameter is equivalent to the grouping column in a `groupby`. Omit it to aggregate all rows in a window together. Inside `reduce`, the special columns `_pw_window_start` and `_pw_window_end` give the window boundaries, and `_pw_instance` gives the instance key.
+
+## Window types
+
+<Tabs>
+  <Tab title="Session">
+    A session window groups consecutive events where the gap between adjacent events (for the same instance) does not exceed `max_gap`. When activity stops for longer than `max_gap`, the current session ends and a new one begins.
+
+    ```python
+    result = table.windowby(
+        table.time,
+        window=pw.temporal.session(max_gap=timedelta(hours=2)),
+        instance=table.name,
+    ).reduce(
+        pw.this.name,
+        session_start=pw.this._pw_window_start,
+        session_end=pw.this._pw_window_end,
+        chocolate_bars=pw.reducers.sum(pw.this.chocolate_bars),
+    )
+
+    pw.debug.compute_and_print(result, include_id=False)
+    ```
+
+    Use session windows when you want to group bursts of activity separated by quiet periods — for example, user interaction sessions on a website.
+  </Tab>
+  <Tab title="Sliding">
+    A sliding window moves through time by a fixed `hop` and covers a period of length `duration`. A single event can appear in multiple windows when `duration > hop`.
+
+    ```python
+    result = table.windowby(
+        table.time,
+        window=pw.temporal.sliding(
+            duration=timedelta(hours=10),
+            hop=timedelta(hours=3),
+        ),
+        instance=table.name,
+    ).reduce(
+        name=pw.this._pw_instance,
+        window_start=pw.this._pw_window_start,
+        window_end=pw.this._pw_window_end,
+        chocolate_bars=pw.reducers.sum(pw.this.chocolate_bars),
+    )
+
+    pw.debug.compute_and_print(result, include_id=False)
+    ```
+
+    Use sliding windows when you want overlapping time periods — for example, a 24-hour rolling average that updates every hour.
+  </Tab>
+  <Tab title="Tumbling">
+    A tumbling window divides the time axis into equal, non-overlapping intervals of length `duration`. Each event falls into exactly one window.
+
+    ```python
+    result = table.windowby(
+        table.time,
+        window=pw.temporal.tumbling(duration=timedelta(hours=5)),
+        instance=table.name,
+    ).reduce(
+        name=pw.this._pw_instance,
+        window_start=pw.this._pw_window_start,
+        window_end=pw.this._pw_window_end,
+        chocolate_bars=pw.reducers.sum(pw.this.chocolate_bars),
+    )
+
+    pw.debug.compute_and_print(result, include_id=False)
+    ```
+
+    Use tumbling windows for fixed-period summaries — for example, hourly or daily aggregates that do not overlap.
+  </Tab>
+</Tabs>
+
+## Temporal behavior: late data and cutoffs
+
+By default, Pathway keeps all window state indefinitely to handle arbitrarily late data. For long-running pipelines you can configure three parameters:
+
+- **`delay`** — wait this long after a record arrives before computing results (reduces recomputation overhead, or delays incomplete windows).
+- **`cutoff`** — stop accepting late data after this amount of time has passed since the window's event time; allows Pathway to free memory.
+- **`keep_results`** — when `True` (default), finalized window results remain in the output after the cutoff. When `False`, they are deleted from the output, which is useful for anomaly detection pipelines where stale alerts should not persist.
+
+Pass these parameters via `pw.temporal.common_behavior`:
+
+```python
+result = table.windowby(
+    table.time,
+    window=pw.temporal.tumbling(duration=timedelta(hours=1)),
+    behavior=pw.temporal.common_behavior(
+        delay=timedelta(seconds=0),
+        cutoff=timedelta(hours=2),
+        keep_results=True,
+    ),
+    instance=table.name,
+).reduce(
+    name=pw.this._pw_instance,
+    window_start=pw.this._pw_window_start,
+    window_end=pw.this._pw_window_end,
+    total=pw.reducers.sum(pw.this.chocolate_bars),
+)
+```
+
+For windows that should be computed exactly once — only after the window closes — use `pw.temporal.exactly_once_behavior`. This is a shorthand that sets `delay` to the window duration and `cutoff` to zero:
+
+```python
+result = table.windowby(
+    table.time,
+    window=pw.temporal.tumbling(duration=timedelta(hours=1)),
+    behavior=pw.temporal.exactly_once_behavior(),
+    instance=table.name,
+).reduce(
+    name=pw.this._pw_instance,
+    window_start=pw.this._pw_window_start,
+    window_end=pw.this._pw_window_end,
+    total=pw.reducers.sum(pw.this.chocolate_bars),
+)
+```
+
+<Note>
+  `exactly_once_behavior` is suitable only when you are willing to wait until the full window's worth of events has been observed before producing any output. For low-latency use cases, use `common_behavior` with an appropriate `delay`.
+</Note>
+
+## Interval join
+
+`interval_join` matches rows from two tables whose timestamps differ by at most a specified interval. Unlike `windowby`, it operates on pairs of rows across two tables:
+
+```python
+from datetime import timedelta
+
+maintenance_period_sec = 30 * 60  # 30 minutes in seconds
+
+records = vehicle_locations.interval_join_left(
+    maintenance,
+    pw.left.timestamp,
+    pw.right.start_time,
+    pw.temporal.interval(-maintenance_period_sec, 0),
+    pw.left.route_id == pw.right.route_id,
+).select(
+    vehicle_locations.timestamp,
+    vehicle_locations.vehicle_id,
+    vehicle_locations.route_id,
+    vehicle_locations.distance_km,
+    delay_sec=60.0 * pw.coalesce(pw.right.delay_minutes, 0),
+)
+```
+
+The interval `(-30*60, 0)` means: match a maintenance event whose `start_time` is between 30 minutes before and exactly at the vehicle location's `timestamp`. Variants:
+
+| Method | Keeps |
+|---|---|
+| `interval_join` | Only matched pairs (inner) |
+| `interval_join_left` | All left rows, `None` on unmatched right |
+| `interval_join_right` | All right rows, `None` on unmatched left |
+| `interval_join_outer` | All rows from both tables |
+
+You can combine the temporal condition with additional equality conditions by passing them as extra positional arguments (as shown with `pw.left.route_id == pw.right.route_id` above).
+
+## Asof join
+
+`asof_join` joins each row in the left table to the closest row in the right table by timestamp. Three match directions are available:
+
+| Direction | Matches |
+|---|---|
+| `BACKWARD` (default) | The most recent right row at or before the left timestamp |
+| `FORWARD` | The next right row at or after the left timestamp |
+| `NEAREST` | The closest right row in either direction |
+
+```python
+merged = events_table.asof_join(
+    price_table,
+    events_table.t,
+    price_table.t,
+    events_table.symbol == price_table.symbol,
+    how=pw.JoinMode.LEFT,
+    direction=pw.temporal.Direction.FORWARD,
+).select(
+    symbol=events_table.symbol,
+    headline=events_table.headline,
+    daily_return=price_table.daily_return,
+    event_t=events_table.t,
+    price_t=price_table.t,
+)
+```
+
+Use `asof_join` when you want to enrich one stream with the most recent state of another — for example, attaching the latest reference price to each trade event.
+
+<Tip>
+  After an `asof_join`, filter out rows where `price_t` is `None` or where the time gap exceeds your tolerance to avoid spurious matches from distant events:
+
+  ```python
+  filtered = merged.filter(
+      merged.price_t.is_not_none()
+  ).filter(
+      pw.this.price_t - pw.this.event_t <= timedelta(days=3)
+  )
+  ```
+</Tip>
+
+## Window join
+
+`window_join` combines rows from two tables that fall inside the same window. It is useful when you want to correlate events from different streams that occur within the same time period:
+
+```python
+result = left_table.window_join(
+    right_table,
+    left_table.t,
+    right_table.t,
+    pw.temporal.tumbling(duration=timedelta(hours=1)),
+    left_table.category == right_table.category,
+).select(
+    left_table.event,
+    right_table.label,
+    window_start=pw.left._pw_window_start,
+)
+```
+
+Variants `window_join_left`, `window_join_right`, and `window_join_outer` follow the same pattern as their counterparts for standard and interval joins.

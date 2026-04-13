@@ -1,0 +1,364 @@
+---
+title: "pw.io connectors: file, HTTP, and cloud storage"
+description: "Reference for Pathway's file system, HTTP, and cloud storage IO connectors, including CSV, JSON Lines, plain text, S3, MinIO, and Google Drive."
+---
+
+Pathway's `pw.io` namespace contains connectors for reading from and writing to files, HTTP endpoints, and cloud storage. All file-based connectors support two polling modes: `"streaming"` (default) watches the source for additions, deletions, and modifications and reflects each change in the live table, while `"static"` reads all available data once and commits it in a single batch. Connectors return a `pw.Table` that flows into Pathway's dataflow graph.
+
+## pw.io.csv
+
+Read and write tables in delimiter-separated values format. The reader accepts a single file, a directory, or a glob pattern. When a directory is given, files are processed in ascending order of modification time.
+
+```python
+import pathway as pw
+
+class InputSchema(pw.Schema):
+    owner: str
+    pet: str
+
+# streaming mode — watches the directory for changes
+t = pw.io.csv.read("./data/", schema=InputSchema)
+
+# static mode — read once
+t = pw.io.csv.read("./data/pets.csv", schema=InputSchema, mode="static")
+```
+
+```python
+# Write a table to CSV
+pw.io.csv.write(t, "./output/pets.csv")
+```
+
+### pw.io.csv.read
+
+```
+pw.io.csv.read(
+    path,
+    *,
+    schema=None,
+    csv_settings=None,
+    mode="streaming",
+    object_pattern="*",
+    with_metadata=False,
+    autocommit_duration_ms=1500,
+    name=None,
+    max_backlog_size=None,
+)
+```
+
+<ParamField path="path" type="str | PathLike" required>
+  Path to a file, directory, or glob pattern. Directories are read recursively; files are processed by ascending modification time.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]">
+  Schema class that defines column names and types. When omitted, all columns are returned as strings.
+</ParamField>
+
+<ParamField path="mode" type="str" default="streaming">
+  Polling mode. `"streaming"` tracks additions, deletions, and modifications in real time. `"static"` reads all available data once.
+</ParamField>
+
+<ParamField path="csv_settings" type="CsvParserSettings">
+  Parser settings such as delimiter character, quote character, and comment character.
+</ParamField>
+
+<ParamField path="with_metadata" type="bool" default="false">
+  When `True`, adds a `_metadata` JSON column with `created_at`, `modified_at`, `seen_at`, `owner`, `path`, and `size` fields.
+</ParamField>
+
+<ParamField path="autocommit_duration_ms" type="int" default="1500">
+  Maximum milliseconds between two commits. Received updates are batched and pushed into the computation graph at this interval.
+</ParamField>
+
+<ParamField path="name" type="str">
+  Unique connector name used in logs, monitoring dashboards, and persistence snapshots.
+</ParamField>
+
+<ParamField path="max_backlog_size" type="int">
+  Limits the number of entries held in processing at once. Reading pauses when the limit is reached and resumes as entries complete.
+</ParamField>
+
+### pw.io.csv.write
+
+```
+pw.io.csv.write(table, filename, ...)
+```
+
+<ParamField path="table" type="pw.Table" required>
+  The table to write.
+</ParamField>
+
+<ParamField path="filename" type="str | PathLike" required>
+  Output file path.
+</ParamField>
+
+---
+
+## pw.io.jsonlines
+
+Read and write tables from JSON Lines (`.jsonl`) files. Each line must be a valid JSON object. Maximum supported nesting depth is 127 levels.
+
+```python
+class LogSchema(pw.Schema):
+    level: str
+    message: str
+
+logs = pw.io.jsonlines.read("./logs/", schema=LogSchema)
+pw.io.jsonlines.write(logs, "./output/logs.jsonl")
+```
+
+### pw.io.jsonlines.read
+
+```
+pw.io.jsonlines.read(
+    path,
+    *,
+    schema=None,
+    mode="streaming",
+    json_field_paths=None,
+    with_metadata=False,
+    autocommit_duration_ms=1500,
+    name=None,
+    max_backlog_size=None,
+)
+```
+
+<ParamField path="path" type="str | PathLike" required>
+  Path to a file, directory, or glob pattern.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]">
+  Schema class that defines column names and types.
+</ParamField>
+
+<ParamField path="mode" type="str" default="streaming">
+  `"streaming"` or `"static"`.
+</ParamField>
+
+<ParamField path="json_field_paths" type="dict[str, str]">
+  Maps column names to JSON Pointer paths (RFC 6901) for extracting nested fields. Example: `{"score": "/result/score"}`.
+</ParamField>
+
+<ParamField path="autocommit_duration_ms" type="int" default="1500">
+  Maximum milliseconds between commits.
+</ParamField>
+
+---
+
+## pw.io.plaintext
+
+Read plain text files line by line into a single `data` column.
+
+```python
+lines = pw.io.plaintext.read("./docs/")
+pw.io.plaintext.write(lines, "./output/lines.txt")
+```
+
+<ParamField path="path" type="str | PathLike" required>
+  Path to a file, directory, or glob pattern.
+</ParamField>
+
+<ParamField path="mode" type="str" default="streaming">
+  `"streaming"` or `"static"`.
+</ParamField>
+
+---
+
+## pw.io.http
+
+Expose Pathway tables as REST endpoints and read from HTTP streams.
+
+### rest_connector
+
+Registers an HTTP route on a `PathwayWebserver` and returns a query table plus a writer callable.
+
+```python
+import pathway as pw
+
+webserver = pw.io.http.PathwayWebserver(host="0.0.0.0", port=8080)
+
+class QuerySchema(pw.Schema):
+    query: str
+
+queries, writer = pw.io.http.rest_connector(
+    webserver=webserver,
+    route="/api/search",
+    schema=QuerySchema,
+    methods=("GET", "POST"),
+    autocommit_duration_ms=50,
+    delete_completed_queries=True,
+)
+```
+
+### pw.io.http.read
+
+Reads a table from an HTTP streaming endpoint. Useful for server-sent events (SSE) or chunked responses.
+
+```python
+import os
+
+table = pw.io.http.read(
+    "https://api.example.com/stream",
+    method="GET",
+    headers={"Authorization": f"Bearer {os.environ['BEARER_TOKEN']}"},
+    format="json",
+    schema=MySchema,
+)
+```
+
+<ParamField path="url" type="str" required>
+  Full URL of the streaming endpoint.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]">
+  Schema for JSON format. Not required for `"raw"` format.
+</ParamField>
+
+<ParamField path="method" type="str" default="GET">
+  HTTP method (`GET`, `POST`, etc.).
+</ParamField>
+
+<ParamField path="format" type="str" default="json">
+  `"json"` parses each chunk as JSON. `"raw"` produces a single `data` column of bytes.
+</ParamField>
+
+<ParamField path="headers" type="dict[str, str]">
+  Request headers. Wildcards are allowed in keys and values.
+</ParamField>
+
+<ParamField path="n_retries" type="int" default="0">
+  Number of retries on failure.
+</ParamField>
+
+<ParamField path="retry_codes" type="tuple" default="(429, 500, 502, 503, 504)">
+  HTTP status codes that trigger a retry.
+</ParamField>
+
+<ParamField path="autocommit_duration_ms" type="int" default="10000">
+  Maximum milliseconds between commits.
+</ParamField>
+
+---
+
+## pw.io.s3
+
+Read from and write to Amazon S3 (and compatible services). The connector requires AWS credentials either passed directly or available via environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`).
+
+```python
+import pathway as pw
+from pathway.io.s3 import AwsS3Settings
+
+s3_settings = pw.io.s3.AwsS3Settings(
+    bucket_name="my-bucket",
+    region="us-east-1",
+)
+
+class DocSchema(pw.Schema):
+    data: bytes
+
+docs = pw.io.s3.read(
+    path="data/documents/",
+    aws_s3_settings=s3_settings,
+    format="binary",
+    schema=DocSchema,
+    mode="static",
+)
+```
+
+<ParamField path="path" type="str" required>
+  Path prefix inside the bucket.
+</ParamField>
+
+<ParamField path="aws_s3_settings" type="AwsS3Settings" required>
+  AWS credentials and bucket configuration.
+</ParamField>
+
+<ParamField path="format" type="str">
+  File format: `"csv"`, `"json"`, `"plaintext"`, `"binary"`, or `"raw"`.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]">
+  Schema for structured formats.
+</ParamField>
+
+<ParamField path="mode" type="str" default="streaming">
+  `"streaming"` polls for new objects; `"static"` reads once.
+</ParamField>
+
+The module also exposes `DigitalOceanS3Settings` and `WasabiS3Settings` helper classes for those compatible S3 providers.
+
+---
+
+## pw.io.minio
+
+Read from and write to MinIO object storage using the same S3-compatible API surface.
+
+```python
+from pathway.io.s3 import MinIOSettings
+
+minio_settings = MinIOSettings(
+    bucket_name="my-bucket",
+    endpoint="http://localhost:9000",
+    access_key="minioadmin",
+    secret_access_key="minioadmin",
+)
+
+docs = pw.io.minio.read(
+    path="documents/",
+    minio_settings=minio_settings,
+    format="binary",
+)
+```
+
+---
+
+## pw.io.gdrive
+
+Read documents from a Google Drive folder or shared drive.
+
+```python
+docs = pw.io.gdrive.read(
+    object_id="<folder-id>",
+    service_user_credentials_file="credentials.json",
+    with_metadata=True,
+)
+```
+
+<ParamField path="object_id" type="str" required>
+  ID of the Google Drive folder to read from.
+</ParamField>
+
+<ParamField path="service_user_credentials_file" type="str" required>
+  Path to a Google service account credentials JSON file.
+</ParamField>
+
+<ParamField path="with_metadata" type="bool" default="false">
+  When `True`, attaches file metadata in a `_metadata` column.
+</ParamField>
+
+---
+
+## pw.io.python
+
+The `python` connector lets you implement a fully custom streaming source by subclassing `pw.io.python.ConnectorSubject`.
+
+```python
+import pathway as pw
+
+class MySubject(pw.io.python.ConnectorSubject):
+    def run(self):
+        for i in range(10):
+            self.next_json({"value": i})
+
+class MySchema(pw.Schema):
+    value: int
+
+t = pw.io.python.read(MySubject(), schema=MySchema)
+```
+
+<ParamField path="subject" type="ConnectorSubject" required>
+  Instance of a `ConnectorSubject` subclass that produces records.
+</ParamField>
+
+<ParamField path="schema" type="type[pw.Schema]" required>
+  Schema of the table produced by the subject.
+</ParamField>

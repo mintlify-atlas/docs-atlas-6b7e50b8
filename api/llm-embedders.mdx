@@ -1,0 +1,256 @@
+---
+title: "Embedding models: OpenAI, LiteLLM, and local embedders"
+description: "Reference for Pathway's text embedding UDFs: OpenAIEmbedder, LiteLLMEmbedder, and SentenceTransformerEmbedder for generating vectors from text columns."
+---
+
+Pathway's embedder UDFs transform a column of text strings into a column of numpy arrays. These arrays are consumed by the vector index inside `VectorStoreServer` or `DocumentStore`, but can also be used directly in any downstream computation. Like all Pathway UDFs, embedders support batching, retries, caching, and concurrency controls configured at construction time.
+
+```python
+import pathway as pw
+from pathway.xpacks.llm import embedders
+
+embedder = embedders.OpenAIEmbedder(model="text-embedding-3-small")
+
+table = pw.debug.table_from_markdown("""
+txt
+Pathway is a Python ETL framework.
+""")
+
+result = table.select(embedding=embedder(pw.this.txt))
+# result schema: {'embedding': numpy.ndarray}
+```
+
+<Note>
+  `OpenAIEmbedder` requires the `OPENAI_API_KEY` environment variable or the `api_key` constructor argument. `SentenceTransformerEmbedder` runs locally and requires the `xpack-llm-local` extra: `pip install pathway[xpack-llm-local]`.
+</Note>
+
+---
+
+## OpenAIEmbedder
+
+Calls the OpenAI Embeddings API. Supports automatic token-length truncation to avoid `context_length_exceeded` errors.
+
+```python
+from pathway.xpacks.llm import embedders
+
+embedder = embedders.OpenAIEmbedder(
+    model="text-embedding-3-small",
+    batch_size=128,
+    truncation_keep_strategy="start",
+)
+
+result = table.select(embedding=embedder(pw.this.text))
+```
+
+### Constructor parameters
+
+<ParamField path="model" type="str" default="text-embedding-3-small">
+  OpenAI embedding model ID. Examples: `"text-embedding-3-small"`, `"text-embedding-3-large"`, `"text-embedding-ada-002"`. Set to `None` to specify the model at call time.
+</ParamField>
+
+<ParamField path="api_key" type="str">
+  OpenAI API key. Falls back to `OPENAI_API_KEY` environment variable.
+</ParamField>
+
+<ParamField path="capacity" type="int">
+  Maximum concurrent in-flight requests. `None` means no limit.
+</ParamField>
+
+<ParamField path="retry_strategy" type="AsyncRetryStrategy">
+  Retry strategy on failure. Defaults to `ExponentialBackoffRetryStrategy`.
+</ParamField>
+
+<ParamField path="cache_strategy" type="CacheStrategy">
+  Caching policy. When set, identical inputs return cached embeddings.
+</ParamField>
+
+<ParamField path="truncation_keep_strategy" type="str" default="start">
+  Truncation behavior when input exceeds the model's token limit:
+  - `"start"` — keeps the first tokens, discards the end
+  - `"end"` — keeps the last tokens, discards the beginning
+  - `None` — no truncation; may raise an API error on long inputs
+</ParamField>
+
+<ParamField path="batch_size" type="int" default="128">
+  Maximum number of texts sent to the API in a single batch request.
+</ParamField>
+
+<ParamField path="encoding_format" type="str">
+  Return format: `"float"` (default) or `"base64"`.
+</ParamField>
+
+### Dimension helper
+
+```python
+# Get the embedding dimension without embedding real data
+dim = embedder.get_embedding_dimension()
+print(dim)  # 1536 for text-embedding-3-small
+```
+
+### Per-call model override
+
+```python
+embedder = embedders.OpenAIEmbedder(model=None)
+
+table = pw.debug.table_from_markdown("""
+txt  | model
+foo  | text-embedding-3-small
+bar  | text-embedding-3-large
+""")
+
+result = table.select(
+    embedding=embedder(pw.this.txt, model=pw.this.model)
+)
+```
+
+---
+
+## LiteLLMEmbedder
+
+Routes embedding requests through [LiteLLM](https://github.com/BerriAI/litellm), giving access to Azure OpenAI, Cohere, Bedrock, Google Vertex AI, and other providers with a single interface.
+
+```python
+from pathway.xpacks.llm import embedders
+
+# Azure OpenAI embeddings
+embedder = embedders.LiteLLMEmbedder(
+    model="azure/text-embedding-3-small",
+    api_base="https://my-resource.openai.azure.com",
+    api_version="2024-02-01",
+)
+
+# Cohere embeddings
+embedder = embedders.LiteLLMEmbedder(model="cohere/embed-english-v3.0")
+```
+
+### Constructor parameters
+
+<ParamField path="model" type="str">
+  LiteLLM model string (`"provider/model-name"`). No default — must be provided here or at call time.
+</ParamField>
+
+<ParamField path="capacity" type="int">
+  Maximum concurrent requests.
+</ParamField>
+
+<ParamField path="retry_strategy" type="AsyncRetryStrategy">
+  Retry strategy. Defaults to `ExponentialBackoffRetryStrategy`.
+</ParamField>
+
+<ParamField path="cache_strategy" type="CacheStrategy">
+  Caching policy.
+</ParamField>
+
+<ParamField path="api_base" type="str">
+  Override provider API endpoint.
+</ParamField>
+
+<ParamField path="api_version" type="str">
+  API version for Azure models.
+</ParamField>
+
+<ParamField path="api_key" type="str">
+  API key if not set through environment variables.
+</ParamField>
+
+Any additional keyword arguments are forwarded to `litellm.aembedding`.
+
+---
+
+## SentenceTransformerEmbedder
+
+Runs inference locally using the [Sentence-Transformers](https://www.sbert.net/) library. No API key is required, but the model must be downloaded before use.
+
+<Note>
+  Install the required extra before using this embedder: `pip install pathway[xpack-llm-local]`.
+</Note>
+
+```python
+from pathway.xpacks.llm import embedders
+
+# CPU inference
+embedder = embedders.SentenceTransformerEmbedder(
+    model="intfloat/e5-large-v2",
+    device="cpu",
+)
+
+# GPU inference
+embedder = embedders.SentenceTransformerEmbedder(
+    model="intfloat/e5-large-v2",
+    device="cuda",
+    batch_size=512,
+)
+
+result = table.select(embedding=embedder(pw.this.text))
+```
+
+### Constructor parameters
+
+<ParamField path="model" type="str" required>
+  Model name from the Hugging Face Hub (e.g., `"intfloat/e5-large-v2"`, `"BAAI/bge-small-en-v1.5"`) or a local directory path.
+</ParamField>
+
+<ParamField path="device" type="str" default="cpu">
+  PyTorch device string: `"cpu"`, `"cuda"`, `"cuda:0"`, `"mps"`, etc.
+</ParamField>
+
+<ParamField path="batch_size" type="int" default="1024">
+  Maximum batch size for the local `encode` call. Larger batches improve throughput on GPU.
+</ParamField>
+
+<ParamField path="call_kwargs" type="dict" default="{}">
+  Default kwargs passed to `SentenceTransformer.encode`. Can be overridden per call. Common options: `normalize_embeddings`, `show_progress_bar`.
+</ParamField>
+
+Any additional keyword arguments are forwarded to the `SentenceTransformer` constructor (e.g., `trust_remote_code`, `token`).
+
+---
+
+## GeminiEmbedder
+
+Calls the Google Gemini Embeddings API.
+
+```python
+from pathway.xpacks.llm import embedders
+
+embedder = embedders.GeminiEmbedder(model="models/text-embedding-004")
+result = table.select(embedding=embedder(pw.this.text))
+```
+
+Set the `GOOGLE_API_KEY` environment variable or pass `api_key` to the constructor.
+
+---
+
+## BedrockEmbedder
+
+Calls Amazon Bedrock embedding models such as `amazon.titan-embed-text-v2:0` or Cohere models hosted on Bedrock.
+
+```python
+from pathway.xpacks.llm import embedders
+
+embedder = embedders.BedrockEmbedder(
+    model_id="amazon.titan-embed-text-v2:0",
+    region_name="us-east-1",
+)
+result = table.select(embedding=embedder(pw.this.text))
+```
+
+AWS credentials are resolved via the standard boto3 credential chain (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, instance profile, etc.).
+
+---
+
+## Using embedders in a pipeline
+
+Embedders are the core building block for any RAG pipeline. Pass an embedder instance to `VectorStoreServer` to have it automatically embed documents and queries:
+
+```python
+from pathway.xpacks.llm.vector_store import VectorStoreServer
+from pathway.xpacks.llm import embedders
+
+embedder = embedders.OpenAIEmbedder(model="text-embedding-3-small")
+
+server = VectorStoreServer(docs_table, embedder=embedder)
+server.run_server(host="0.0.0.0", port=8666)
+```
+
+See [VectorStoreServer and DocumentStore API reference](/api/llm-vector-store) for a complete example.

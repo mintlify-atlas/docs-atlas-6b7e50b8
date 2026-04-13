@@ -1,0 +1,246 @@
+---
+title: "LLM chat wrappers: OpenAI, LiteLLM, and more"
+description: "Reference for Pathway's LLM chat UDFs — OpenAIChat, LiteLLMChat, and CohereChat — for applying text generation models column-by-column in a Pathway table."
+---
+
+Pathway's LLM chat wrappers are [User-Defined Functions (UDFs)](/api/udfs) that call language model APIs on a per-row basis inside a Pathway dataflow. Because they are UDFs, they integrate with Pathway's built-in retry strategies, caching, and concurrency controls. Each wrapper is instantiated once with constructor arguments (model, API key, capacity, etc.) and then called on a column expression to produce a new column of responses.
+
+The wrappers accept messages in the [OpenAI chat format](https://platform.openai.com/docs/api-reference/chat): a list of dicts with `role` and `content` keys. Use `pw.xpacks.llm.llms.prompt_chat_single_qa(text)` to wrap a plain string in the expected structure.
+
+```python
+import pathway as pw
+from pathway.xpacks.llm import llms
+
+chat = llms.OpenAIChat(model="gpt-4o-mini")
+
+table = pw.debug.table_from_markdown("""
+prompt
+What is Pathway?
+""")
+
+result = table.select(
+    answer=chat(llms.prompt_chat_single_qa(pw.this.prompt))
+)
+```
+
+<Note>
+  Most wrappers read API keys from environment variables by default: `OPENAI_API_KEY` for OpenAI, `COHERE_API_KEY` for Cohere. You can also pass the key explicitly to the constructor. Never hard-code credentials in source code.
+</Note>
+
+---
+
+## OpenAIChat
+
+Calls the OpenAI Chat Completions API. The underlying HTTP client is `openai.AsyncOpenAI`.
+
+```python
+from pathway.xpacks.llm import llms
+
+chat = llms.OpenAIChat(
+    model="gpt-4o",
+    capacity=10,
+    temperature=0.2,
+    max_tokens=512,
+)
+
+result = table.select(answer=chat(llms.prompt_chat_single_qa(pw.this.prompt)))
+```
+
+### Constructor parameters
+
+<ParamField path="model" type="str" default="gpt-3.5-turbo">
+  OpenAI model ID. Examples: `"gpt-4o"`, `"gpt-4o-mini"`, `"gpt-4-turbo"`. Set to `None` to specify the model at call time via a column reference.
+</ParamField>
+
+<ParamField path="api_key" type="str">
+  OpenAI API key. Falls back to the `OPENAI_API_KEY` environment variable when omitted.
+</ParamField>
+
+<ParamField path="capacity" type="int">
+  Maximum number of concurrent in-flight API requests. `None` means no limit.
+</ParamField>
+
+<ParamField path="retry_strategy" type="AsyncRetryStrategy">
+  Strategy for handling failures. Defaults to `ExponentialBackoffRetryStrategy`. Pass `None` to disable retries.
+</ParamField>
+
+<ParamField path="cache_strategy" type="CacheStrategy">
+  Caching policy. When set, identical prompts return the cached response without an API call. Defaults to `None` (no cache).
+</ParamField>
+
+<ParamField path="temperature" type="float">
+  Sampling temperature between 0 and 2. Higher values produce more random output.
+</ParamField>
+
+<ParamField path="max_tokens" type="int">
+  Maximum number of tokens to generate.
+</ParamField>
+
+<ParamField path="response_format" type="dict">
+  Output format object. Set to `{"type": "json_object"}` to enable JSON mode.
+</ParamField>
+
+<ParamField path="base_url" type="str">
+  Override the default OpenAI API base URL. Useful for Azure OpenAI or compatible proxies.
+</ParamField>
+
+<ParamField path="async_mode" type="str" default="batch_async">
+  `"batch_async"` batches requests within a commit window. `"fully_async"` fires requests as soon as they arrive.
+</ParamField>
+
+Any other OpenAI Chat Completions parameter (`top_p`, `frequency_penalty`, `presence_penalty`, `seed`, `stop`, `tools`, `tool_choice`, etc.) can be passed as a keyword argument to the constructor or overridden per call.
+
+### Per-call model override
+
+```python
+chat = llms.OpenAIChat(model=None)  # no default model
+
+table = pw.debug.table_from_markdown("""
+prompt          | model
+Summarize this. | gpt-4o-mini
+Translate this. | gpt-4o
+""")
+
+result = table.select(
+    answer=chat(llms.prompt_chat_single_qa(pw.this.prompt), model=pw.this.model)
+)
+```
+
+---
+
+## LiteLLMChat
+
+Routes requests through [LiteLLM](https://github.com/BerriAI/litellm), a unified interface for 100+ LLM providers including Azure OpenAI, Amazon Bedrock, Google Gemini, Anthropic, HuggingFace, and Ollama.
+
+```python
+from pathway.xpacks.llm import llms
+
+# Azure OpenAI
+chat = llms.LiteLLMChat(
+    model="azure/gpt-4o",
+    api_base="https://my-resource.openai.azure.com",
+    api_version="2024-02-01",
+)
+
+# Anthropic Claude
+chat = llms.LiteLLMChat(model="claude-3-5-sonnet-20241022")
+
+# Local Ollama
+chat = llms.LiteLLMChat(model="ollama/llama3.2", api_base="http://localhost:11434")
+```
+
+### Constructor parameters
+
+<ParamField path="model" type="str">
+  LiteLLM model string. Format is `"provider/model-name"`. See the [LiteLLM provider docs](https://docs.litellm.ai/docs/providers) for the full list. No default — must be specified here or per call.
+</ParamField>
+
+<ParamField path="capacity" type="int">
+  Maximum concurrent requests.
+</ParamField>
+
+<ParamField path="retry_strategy" type="AsyncRetryStrategy">
+  Retry strategy. Defaults to `ExponentialBackoffRetryStrategy`.
+</ParamField>
+
+<ParamField path="cache_strategy" type="CacheStrategy">
+  Caching policy.
+</ParamField>
+
+<ParamField path="api_base" type="str">
+  Override the provider's default API endpoint.
+</ParamField>
+
+<ParamField path="api_version" type="str">
+  API version, required for Azure models.
+</ParamField>
+
+<ParamField path="num_retries" type="int">
+  Number of retries managed by LiteLLM itself (separate from Pathway's `retry_strategy`).
+</ParamField>
+
+<ParamField path="fallbacks" type="list">
+  List of fallback model strings to try if the primary model fails.
+</ParamField>
+
+Any additional keyword arguments are forwarded to the LiteLLM `completion` call.
+
+---
+
+## CohereChat
+
+Calls the Cohere Chat API.
+
+```python
+from pathway.xpacks.llm import llms
+
+chat = llms.CohereChat(model="command-r-plus")
+result = table.select(answer=chat(llms.prompt_chat_single_qa(pw.this.prompt)))
+```
+
+### Constructor parameters
+
+<ParamField path="model" type="str">
+  Cohere model name. Examples: `"command-r"`, `"command-r-plus"`.
+</ParamField>
+
+<ParamField path="api_key" type="str">
+  Cohere API key. Falls back to `COHERE_API_KEY` environment variable.
+</ParamField>
+
+<ParamField path="capacity" type="int">
+  Maximum concurrent requests.
+</ParamField>
+
+<ParamField path="retry_strategy" type="AsyncRetryStrategy">
+  Retry strategy.
+</ParamField>
+
+<ParamField path="cache_strategy" type="CacheStrategy">
+  Caching policy.
+</ParamField>
+
+---
+
+## Building prompts
+
+Use `llms.prompt_chat_single_qa` to convert a string column into the message list format expected by all chat wrappers:
+
+```python
+# Produces: [{"role": "user", "content": <text>}]
+messages = llms.prompt_chat_single_qa(pw.this.question)
+```
+
+For multi-turn conversations, construct a list of dicts directly in a `pw.udf`:
+
+```python
+@pw.udf
+def build_messages(system_prompt: str, user_query: str) -> list[dict]:
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_query},
+    ]
+
+result = table.select(
+    answer=chat(build_messages(pw.this.system, pw.this.query))
+)
+```
+
+---
+
+## Caching and retry
+
+All wrappers inherit Pathway's UDF infrastructure:
+
+```python
+from pathway.udfs import DiskCache, ExponentialBackoffRetryStrategy
+
+chat = llms.OpenAIChat(
+    model="gpt-4o-mini",
+    cache_strategy=DiskCache(cache_dir="./llm-cache"),
+    retry_strategy=ExponentialBackoffRetryStrategy(max_retries=6),
+    capacity=20,
+)
+```
+
+Disk cache stores responses keyed by the full prompt so repeated identical queries skip the API entirely — useful when restarting a pipeline after a code change.

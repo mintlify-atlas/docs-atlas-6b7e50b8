@@ -1,0 +1,367 @@
+---
+title: "pw.Table — core data structure in Pathway"
+description: "Complete API reference for pw.Table, the central data structure in Pathway, covering select, filter, join, groupby, flatten, ix, and mutation methods."
+---
+
+`pw.Table` is the primary data structure in Pathway. Every input connector, join, groupby, and transformation produces a `Table`. Unlike a static dataframe, a `pw.Table` represents a continuously updated relation backed by Pathway's Rust engine: when upstream data changes, the engine incrementally recomputes only the affected rows and propagates diffs downstream. Tables are typed — each column has a statically known `DType` that is checked at pipeline construction time.
+
+A `Table` is parameterized by a schema (`Table[TSchema]`) that describes its columns and their types. You can access the schema at runtime via the `.schema` property. Columns are referenced as attributes (`t.age`) or via bracket access (`t["age"]`). The special pseudo-column `.id` holds each row's unique `pw.Pointer` key.
+
+---
+
+## Creating tables
+
+In production, tables come from I/O connectors (`pw.io.*`). For development and testing, use the debug helpers:
+
+```python
+import pathway as pw
+
+t = pw.debug.table_from_markdown('''
+age | owner | pet
+ 10 | Alice | dog
+  9 | Bob   | dog
+  8 | Alice | cat
+  7 | Bob   | dog
+''')
+
+# Create a typed empty table
+empty = pw.Table.empty(age=float, name=str)
+```
+
+<ParamField path="**kwargs" type="DType">
+  Column names mapped to their Python types (e.g. `age=int`, `name=str`). Passed as keyword arguments to `pw.Table.empty()`.
+</ParamField>
+
+---
+
+## Column projection
+
+### `.select(*args, **kwargs)`
+
+Build a new table containing only the specified columns. Column expressions can reference any column of the same table or produce derived values. Assigning to the special name `id` reindexes the table.
+
+```python
+t2 = t.select(t.owner, t.pet)               # keep two columns
+t3 = t.select(animal=t.pet, years=t.age)    # rename on the fly
+t4 = t.select(senior=t.age > 9)             # derived boolean column
+t5 = t.select(pw.this.owner, pw.this.age)   # using pw.this proxy
+```
+
+<ParamField path="*args" type="ColumnReference">
+  Column references whose names are preserved in the output.
+</ParamField>
+
+<ParamField path="**kwargs" type="ColumnExpression">
+  New column names mapped to column expressions, constants, or UDF results.
+</ParamField>
+
+---
+
+### `.with_columns(*args, **kwargs)`
+
+Add or overwrite columns while keeping all existing columns. Semantically equivalent to `self.select(*self, **kwargs)`.
+
+```python
+t2 = t.with_columns(age_squared=t.age * t.age)
+t3 = t.with_columns(owner=t.owner.str.upper())   # overwrite existing column
+```
+
+---
+
+### `.without(*columns)`
+
+Drop one or more columns by name or column reference. All other columns are preserved.
+
+```python
+t2 = t.without(t.age)               # drop by column reference
+t3 = t.without("age", "pet")        # drop by string name
+t4 = t.without(t.age, pw.this.pet)  # mixed forms work too
+```
+
+<ParamField path="*columns" type="str | ColumnReference">
+  Columns to remove. Can be bare strings or column references.
+</ParamField>
+
+---
+
+### `.rename(names_mapping=None, **kwargs)`
+
+Rename columns. Accepts either a `dict` mapping old names to new names, or keyword arguments where the key is the new name and the value is the old column reference.
+
+```python
+# dict form
+t2 = t.rename({"age": "years_old", "pet": "animal"})
+
+# keyword form
+t3 = t.rename(years_old=t.age, animal=t.pet)
+```
+
+---
+
+## Filtering
+
+### `.filter(expr)`
+
+Keep only rows where the boolean expression is `True`. The expression must evaluate to `bool`; Pathway raises a `TypeError` at construction time otherwise.
+
+```python
+adults = t.filter(t.age >= 18)
+alice_rows = t.filter(t.owner == "Alice")
+combined = t.filter((t.age > 8) & (t.owner == "Bob"))
+```
+
+<ParamField path="filter_expression" type="ColumnExpression[bool]" required>
+  A boolean column expression. Only rows where this evaluates to `True` are kept.
+</ParamField>
+
+---
+
+## Joining
+
+All join methods are accessed via `pw.Table` instances. The `how` parameter controls the join mode; alternatively, use the dedicated method variants.
+
+### `.join(other, *on, how=pw.JoinMode.INNER)`
+
+Join `self` with `other` on the provided equality conditions. Returns a `JoinResult` that must be followed by `.select()` to produce a table.
+
+```python
+result = t_employees.join(
+    t_departments,
+    t_employees.dept_id == t_departments.id,
+).select(t_employees.name, t_departments.dept_name)
+```
+
+<ParamField path="other" type="Table" required>
+  The table to join with.
+</ParamField>
+
+<ParamField path="*on" type="ColumnExpression">
+  Equality conditions of the form `left.col == right.col`. Multiple conditions are ANDed.
+</ParamField>
+
+<ParamField path="how" type="pw.JoinMode" default="pw.JoinMode.INNER">
+  Join mode: `INNER`, `LEFT`, `RIGHT`, or `OUTER`.
+</ParamField>
+
+**Convenience variants:**
+
+| Method | Equivalent |
+|---|---|
+| `.join_inner(other, *on)` | `how=pw.JoinMode.INNER` |
+| `.join_left(other, *on)` | `how=pw.JoinMode.LEFT` |
+| `.join_right(other, *on)` | `how=pw.JoinMode.RIGHT` |
+| `.join_outer(other, *on)` | `how=pw.JoinMode.OUTER` |
+
+```python
+# Left join: keep all rows from t1, fill nulls from t2
+result = t1.join_left(t2, t1.key == t2.key).select(
+    t1.name, t2.score
+)
+```
+
+---
+
+## Grouping and aggregation
+
+### `.groupby(*args)` → `GroupedTable`
+
+Group rows by the specified column references. Returns a `GroupedTable` object that is not yet a `Table` — it must be followed by `.reduce()`.
+
+```python
+grouped = t.groupby(t.owner, t.pet)
+```
+
+<ParamField path="*args" type="ColumnReference" required>
+  Columns to group by. All arguments must be column references (not strings).
+</ParamField>
+
+<ParamField path="id" type="ColumnReference">
+  Optional column whose values become the row IDs of the result.
+</ParamField>
+
+<ParamField path="sort_by" type="ColumnReference">
+  Optional column used as a sort key for ordered reducers.
+</ParamField>
+
+### `.reduce(**kwargs)` on `GroupedTable`
+
+Aggregate the grouped table. Each keyword argument names an output column and its value is a reducer expression.
+
+```python
+result = t.groupby(t.owner).reduce(
+    t.owner,
+    total_age=pw.reducers.sum(t.age),
+    n_pets=pw.reducers.count(),
+)
+```
+
+You can also call `.reduce()` directly on an ungrouped table to collapse the entire table to a single row:
+
+```python
+total = t.reduce(grand_total=pw.reducers.sum(t.age))
+```
+
+See [pw.reducers](/api/reducers) for the full list of available reducer functions.
+
+---
+
+## Exploding list columns
+
+### `.flatten(to_flatten, *, origin_id=None)`
+
+Explode a list or JSON-array column into one row per element. All other columns are duplicated for each element. The original row's ID can be preserved in a new column by setting `origin_id`.
+
+```python
+t = pw.debug.table_from_markdown('''
+  | tags
+1 | ["a","b","c"]
+''')
+
+flat = t.flatten(t.tags)               # one row per tag
+flat_with_src = t.flatten(t.tags, origin_id="src_id")  # keep origin
+```
+
+<ParamField path="to_flatten" type="ColumnReference" required>
+  The column to flatten. Must be iterable (list, tuple) or a JSON array.
+</ParamField>
+
+<ParamField path="origin_id" type="str">
+  If provided, a new column with this name is added containing the `pw.Pointer` of the originating row.
+</ParamField>
+
+---
+
+## Index operations
+
+### `.ix(expression, *, optional=False, allow_misses=False)`
+
+Reindex the table using an expression that evaluates to a `pw.Pointer`. The expression determines which rows of `self` to look up. Returns a table view with the same columns but with rows from `self` selected by the pointer expression.
+
+```python
+# Look up each bird's Latin genus from a second table
+ret = t_birds.select(
+    t_birds.desc,
+    latin=t_animals.ix(t_birds.id).genus,
+)
+```
+
+<ParamField path="expression" type="ColumnExpression[Pointer]" required>
+  Expression that evaluates to a `pw.Pointer` into `self`.
+</ParamField>
+
+<ParamField path="optional" type="bool" default="False">
+  If `True`, `None` pointer values produce `None` in the output rather than raising an error.
+</ParamField>
+
+<ParamField path="allow_misses" type="bool" default="False">
+  If `True`, pointers that do not exist in `self` produce `None` instead of a `RuntimeError`.
+</ParamField>
+
+### `.ix_ref(*args, optional=False, allow_misses=False)`
+
+Higher-level version of `.ix()`: computes the pointer from the provided values using `pointer_from()` and then calls `.ix()`. Useful for looking up rows by primary key values.
+
+```python
+t2 = t1.with_id_from(pw.this.name)
+
+# Attach every row's name with Alice's pet
+t3 = t1.select(*pw.this, alices_pet=t2.ix_ref("Alice").pet)
+
+# Look up aggregation results by a join key
+counts = t1.groupby(pw.this.pet).reduce(pw.this.pet, n=pw.reducers.count())
+t4 = t1.select(*pw.this, count=counts.ix_ref(t1.pet).n)
+```
+
+---
+
+## Mutating rows
+
+### `.update_cells(other)`
+
+Update the values of existing rows. `other` must have a subset of `self`'s columns and a subset of `self`'s row IDs. For rows present in `other`, the corresponding cells are overwritten; all other rows are unchanged.
+
+```python
+updates = pw.debug.table_from_markdown('''
+  | age
+1 | 99
+''')
+pw.universes.promise_is_subset_of(updates, t)
+patched = t.update_cells(updates)
+```
+
+Also available as the `<<` operator: `t << updates`.
+
+### `.update_rows(other)`
+
+Add or overwrite entire rows. Unlike `update_cells`, `other` must have exactly the same columns as `self`. Rows present in `other` replace those in `self`; rows only in `other` are inserted; rows only in `self` are kept unchanged.
+
+```python
+new_rows = pw.debug.table_from_markdown('''
+   | age | owner | pet
+ 1 | 99  | Alice | cat
+12 | 50  | Tom   | fish
+''')
+merged = t.update_rows(new_rows)
+```
+
+---
+
+## Concatenating tables
+
+### `.concat(*others)`
+
+Union `self` with one or more tables that have the same schema and **disjoint** row IDs. All original IDs are preserved.
+
+```python
+pw.universes.promise_are_pairwise_disjoint(t1, t2)
+combined = t1.concat(t2)
+```
+
+### `.concat_reindex(*others)`
+
+Same as `.concat()` but assigns fresh synthetic IDs to all rows, resolving any ID conflicts.
+
+```python
+merged = t1.concat_reindex(t2, t3)
+```
+
+---
+
+## Schema and type inspection
+
+```python
+# Access the schema object
+print(t.schema)
+# <pathway.Schema types={'age': <class 'int'>, 'owner': <class 'str'>, ...}>
+
+# Get column type hints as a dict
+print(t.schema.typehints())
+
+# List column names
+print(list(t.column_names()))
+
+# Access the id pseudo-column (type pw.Pointer)
+id_col = t.id
+```
+
+---
+
+## Static factory methods
+
+### `pw.Table.empty(**kwargs)`
+
+Create an empty table with a given column schema. Useful for type-checking and as a placeholder in iterative pipelines.
+
+```python
+t = pw.Table.empty(age=float, name=str)
+pw.debug.compute_and_print(t, include_id=False)
+# age | name
+```
+
+### `pw.Table.from_columns(*args, **kwargs)`
+
+Build a table from existing column references, all of which must share the same universe (row ID set).
+
+```python
+combined = pw.Table.from_columns(t1.pet, score=t2.value)
+```

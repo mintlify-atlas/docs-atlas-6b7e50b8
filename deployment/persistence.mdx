@@ -1,0 +1,220 @@
+---
+title: "Pathway persistence: save and resume pipeline state"
+description: "Checkpoint Pathway pipeline state to the filesystem, S3, or Azure Blob Storage and automatically recover from failures or resume after planned restarts."
+---
+
+Pathway pipelines are long-running streaming processes. If a pipeline is restarted — whether due to a crash, a planned redeployment, or a cloud preemption — the default behaviour is to replay all input from the beginning. Persistence changes that: Pathway periodically snapshots the internal computation state and the read offsets for every input connector, so on restart it can resume from where it stopped rather than reprocessing everything from scratch.
+
+Persistence is configured with two classes from `pw.persistence`: `Backend` (where to store the state) and `Config` (how often to snapshot and which persistence mode to use). Both are passed to `pw.run()` via the `persistence_config` argument.
+
+## Quick start
+
+The minimal configuration uses the local filesystem as a backend:
+
+```python
+import pathway as pw
+
+# Define your pipeline as normal
+class InputSchema(pw.Schema):
+    word: str
+
+words = pw.io.csv.read("inputs/", schema=InputSchema, name="words_source")
+word_counts = words.groupby(words.word).reduce(words.word, count=pw.reducers.count())
+pw.io.jsonlines.write(word_counts, "result.jsonlines")
+
+# Configure persistence
+backend = pw.persistence.Backend.filesystem("./state/")
+persistence_config = pw.persistence.Config(backend)
+
+pw.run(persistence_config=persistence_config)
+```
+
+After the first run, the `./state/` directory contains the snapshot and metadata. On any subsequent restart, Pathway loads the snapshot and continues from the last committed offset.
+
+## Storage backends
+
+Pathway supports three durable backends for persisted state.
+
+### Filesystem
+
+Store checkpoints in a local directory. Suitable for single-machine deployments and development.
+
+```python
+backend = pw.persistence.Backend.filesystem("./state/")
+```
+
+<Warning>
+  Local filesystem persistence does not survive container replacement in cloud environments. For cloud deployments, use S3 or Azure Blob Storage, or mount a persistent volume into the container.
+</Warning>
+
+### Amazon S3
+
+Store checkpoints in an S3 bucket. Suitable for any cloud deployment where the container may be replaced.
+
+```python
+import pathway as pw
+from pathway.io.s3 import AwsS3Settings
+
+s3_settings = AwsS3Settings(
+    bucket_name="my-pathway-state",
+    region="us-east-1",
+    access_key="YOUR_ACCESS_KEY",
+    secret_access_key="YOUR_SECRET_KEY",
+)
+
+backend = pw.persistence.Backend.s3(
+    root_path="pathway/state/my-pipeline/",
+    bucket_settings=s3_settings,
+)
+persistence_config = pw.persistence.Config(backend)
+
+pw.run(persistence_config=persistence_config)
+```
+
+### Azure Blob Storage
+
+Store checkpoints in an Azure Blob Storage container.
+
+```python
+backend = pw.persistence.Backend.azure(
+    root_path="pathway/state/",
+    account="your-storage-account",
+    password="YOUR_ACCOUNT_KEY",
+    container="pathway-state",
+)
+persistence_config = pw.persistence.Config(backend)
+
+pw.run(persistence_config=persistence_config)
+```
+
+## `pw.persistence.Config` parameters
+
+```python
+pw.persistence.Config(
+    backend,                        # Required: Backend instance
+    snapshot_interval_ms=0,         # How often to flush snapshots (0 = as fast as possible)
+    persistence_mode=pw.PersistenceMode.PERSISTING,  # See table below
+    worker_scaling_enabled=False,   # Enable dynamic worker scaling (requires pathway spawn)
+    workload_tracking_window_ms=120000,  # Window for scaling decisions (ms)
+)
+```
+
+### Persistence modes
+
+| Mode | Description |
+|---|---|
+| `pw.PersistenceMode.PERSISTING` | Default. Persists full pipeline state: input offsets, operator state, and output positions. Guarantees at-least-once delivery on recovery. |
+| `pw.PersistenceMode.OPERATOR_PERSISTING` | Persists only internal operator state, not input positions. The most efficient mode. Inputs are not replayed on restart. |
+| `pw.PersistenceMode.UDF_CACHING` | Only caches UDF call results. Useful for memoizing expensive Python functions without full pipeline persistence. |
+
+## Unique source names
+
+Pathway needs to match each input connector in the current code to its persisted offset from the previous run. It does this using a `name` parameter on input connectors.
+
+By default, Pathway assigns names automatically based on the order connectors appear in the code. This is fragile: adding or reordering connectors changes the auto-generated names, breaking the offset mapping.
+
+**Always assign explicit names when using persistence:**
+
+```python
+# Without persistence — name is optional
+words = pw.io.csv.read("inputs/", schema=InputSchema)
+
+# With persistence — assign a stable, explicit name
+words = pw.io.csv.read("inputs/", schema=InputSchema, name="words_source")
+```
+
+The name string is stored in the persistence backend. As long as you keep the same name, you can change the connector's path, format, or field names without losing the persisted offset.
+
+## Failure recovery and at-least-once semantics
+
+When Pathway restarts with persistence enabled, it:
+
+1. Loads the latest snapshot from the backend.
+2. Reads the committed input offsets stored in the metadata.
+3. Re-reads any input records that arrived after the last committed offset.
+4. Replays those records through the pipeline before continuing with new data.
+
+The delivery guarantee is **at-least-once**. Pathway splits inputs into transactional mini-batches. If the process is killed mid-batch, the outputs for that batch may be re-emitted on restart. Graceful shutdowns (e.g., `SIGTERM` followed by the engine flushing) achieve effectively exactly-once semantics for the committed batches.
+
+<Tip>
+  Increase `snapshot_interval_ms` (e.g., to `5000`) if persistence is consuming too many I/O resources. A higher value means Pathway can fall further behind the latest state before flushing, which reduces I/O at the cost of a longer replay window on recovery.
+</Tip>
+
+## Backfilling when updating the pipeline
+
+When you add a new connector to a running pipeline and restart it, Pathway will process all historical data for that connector from offset 0 before resuming near-real-time operation. This is called **backfilling**.
+
+To control backfilling behaviour:
+
+```python
+# Assign a fresh name to a new connector so Pathway treats it as
+# a new source and backfills from the start
+new_table = pw.io.kafka.read(
+    ...,
+    name="new_kafka_topic_v1",
+)
+
+# Reuse the old name to continue from the persisted offset
+existing_table = pw.io.csv.read(
+    "new_path/",
+    schema=InputSchema,
+    name="existing_csv_source",  # same name as before the update
+)
+```
+
+If you need to force a full replay of an existing source (for example, after fixing a bug in a UDF), delete or rename its entry in the persistence backend, or change its `name` to a new string.
+
+## Full example: S3-backed pipeline
+
+```python
+import pathway as pw
+from pathway.io.s3 import AwsS3Settings
+
+class EventSchema(pw.Schema):
+    user_id: str
+    action: str
+    ts: int
+
+# Input connectors with stable names
+events = pw.io.kafka.read(
+    rdkafka_settings={"bootstrap.servers": "broker:9092", "group.id": "pw-group"},
+    topic="user-events",
+    schema=EventSchema,
+    name="kafka_user_events",
+)
+
+# Transformation
+action_counts = events.groupby(events.user_id, events.action).reduce(
+    events.user_id,
+    events.action,
+    count=pw.reducers.count(),
+)
+
+pw.io.jsonlines.write(action_counts, "output/action_counts.jsonl")
+
+# Persistence via S3
+s3_settings = AwsS3Settings(
+    bucket_name="my-pathway-state",
+    region="us-east-1",
+    access_key="YOUR_ACCESS_KEY",
+    secret_access_key="YOUR_SECRET_KEY",
+)
+
+backend = pw.persistence.Backend.s3(
+    root_path="pathway/state/action-counter/",
+    bucket_settings=s3_settings,
+)
+persistence_config = pw.persistence.Config(
+    backend,
+    snapshot_interval_ms=2000,
+    persistence_mode=pw.PersistenceMode.PERSISTING,
+)
+
+pw.run(persistence_config=persistence_config)
+```
+
+## Next steps
+
+- [Monitoring](/deployment/monitoring) — observe pipeline health, latency, and message throughput in real time.
+- [Docker deployment](/deployment/docker) — package your persistent pipeline in a container.
+- [Cloud deployment](/deployment/cloud) — run persistent pipelines on GCP, AWS, Azure, or Kubernetes with durable cloud storage backends.

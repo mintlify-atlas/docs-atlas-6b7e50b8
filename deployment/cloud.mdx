@@ -1,0 +1,231 @@
+---
+title: "Deploy Pathway to cloud platforms"
+description: "Deploy Pathway to GCP, AWS Fargate, Azure, Render, and Kubernetes. Includes guidance on Docker images, environment variables, and distributed multi-node setup."
+---
+
+Because Pathway pipelines are packaged as standard Docker containers, they deploy to every major cloud platform without special adapters. You build a container image once (locally or in CI), push it to a registry, and point the cloud service at that image. The only Pathway-specific considerations are threading configuration via `pathway spawn`, passing secrets as environment variables, and — for stateful pipelines — mounting durable storage for persistence. The sections below cover each platform in turn.
+
+<Note>
+  Multi-server **distributed deployment** across multiple nodes requires Pathway Enterprise. Pathway Enterprise provides Kubernetes stateful-set support, helm chart integration, and production SLAs. [Learn more about Pathway Enterprise](https://pathway.com/pricing).
+</Note>
+
+## Platform guides
+
+<CardGroup cols={2}>
+  <Card title="Google Cloud Run" icon="google" href="#google-cloud-platform-gcp">
+    Continuously deploy from GitHub using Cloud Build and run containers on Google's managed serverless infrastructure.
+  </Card>
+  <Card title="AWS Fargate" icon="aws" href="#aws-fargate">
+    Run Pathway in a serverless ECS task using the Pathway BYOL container from the AWS Marketplace.
+  </Card>
+  <Card title="Azure Container Instances" icon="microsoft" href="#azure-container-instances">
+    Deploy via the Pathway BYOL listing on the Azure Marketplace or configure ACI directly with the Azure Python SDK.
+  </Card>
+  <Card title="Render" icon="server" href="#render">
+    Deploy a Pathway web service from a public or private GitHub repository in a few clicks.
+  </Card>
+</CardGroup>
+
+---
+
+## Google Cloud Platform (GCP)
+
+GCP Cloud Run builds and runs your container on fully managed infrastructure. It connects directly to a GitHub repository via Cloud Build, so pushing a commit redeploys your pipeline automatically.
+
+<Steps>
+  <Step title="Create a GCP project">
+    Go to the [GCP Console](https://console.cloud.google.com/projectcreate) and create a new project.
+  </Step>
+  <Step title="Create a Cloud Run service">
+    Open [Cloud Run](https://console.cloud.google.com/run), click **Create Service**, and select **Continuously deploy from a repository**. Connect Cloud Build to your GitHub repository and choose **Dockerfile** as the build type.
+  </Step>
+  <Step title="Configure the service">
+    - Set authentication to **Allow unauthenticated invocations** for public APIs.
+    - Under **Container resources**, increase memory to at least **1 GiB** — Pathway's Rust engine benefits from headroom.
+    - Add any required environment variables (API keys, connector credentials) in the **Variables & Secrets** panel.
+  </Step>
+  <Step title="Deploy and test">
+    Click **Create**. Once the green check mark appears, copy the service URL and test it:
+
+    ```bash
+    curl -X POST -d '{"query": "hello"}' https://YOUR-SERVICE-URL
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+  Subsequent pushes to your repository trigger automatic redeployments. Monitor progress under the **Revisions** tab in Cloud Run.
+</Tip>
+
+---
+
+## AWS Fargate
+
+AWS Fargate runs containers without requiring you to manage EC2 instances. Pathway publishes a **BYOL (Bring Your Own License)** container on the [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-qijbgoyohele4) that ships with Pathway pre-installed and is free to acquire.
+
+The container starts by running `pathway spawn-from-env`, which reads launch arguments from the `PATHWAY_SPAWN_ARGS` environment variable. This means you can point it at any GitHub-hosted pipeline without modifying the image.
+
+```bash
+# Run a GitHub-hosted pipeline locally to verify before deploying
+PATHWAY_LICENSE_KEY="YOUR-KEY" \
+PATHWAY_SPAWN_ARGS="--repository-url https://github.com/your-org/your-repo python main.py" \
+pathway spawn-from-env
+```
+
+Key environment variables for a Fargate task:
+
+| Variable | Description |
+|---|---|
+| `PATHWAY_LICENSE_KEY` | Your Pathway license key (required for enterprise features) |
+| `PATHWAY_SPAWN_ARGS` | Arguments forwarded to `pathway spawn` — include `--repository-url` to clone from GitHub |
+| `GITHUB_PERSONAL_ACCESS_TOKEN` | GitHub PAT if the repository is private |
+| `AWS_S3_OUTPUT_PATH` | S3 path for pipeline output (e.g., `s3://your-bucket/output/`) |
+| `AWS_S3_ACCESS_KEY` | S3 access key |
+| `AWS_S3_SECRET_ACCESS_KEY` | S3 secret access key |
+
+A minimal Fargate task definition (submitted via `boto3`) looks like this:
+
+```python
+import boto3
+
+ecs_client = boto3.client("ecs", region_name="eu-central-1")
+
+task_definition = {
+    "family": "pathway-pipeline",
+    "networkMode": "awsvpc",
+    "requiresCompatibilities": ["FARGATE"],
+    "cpu": "2048",       # 2 vCPUs
+    "memory": "8192",    # 8 GiB
+    "executionRoleArn": "arn:aws:iam::YOUR_ACCOUNT_ID:role/ecsTaskExecutionRole",
+    "containerDefinitions": [
+        {
+            "name": "pathway-container",
+            "image": "CONTAINER_IMAGE_FROM_MARKETPLACE",
+            "essential": True,
+            "environment": [
+                {"name": "PATHWAY_LICENSE_KEY", "value": "YOUR-KEY"},
+                {"name": "PATHWAY_SPAWN_ARGS", "value": "--repository-url https://github.com/your-org/your-repo python main.py"},
+            ],
+        }
+    ],
+}
+
+response = ecs_client.register_task_definition(**task_definition)
+task_arn = response["taskDefinition"]["taskDefinitionArn"]
+```
+
+---
+
+## Azure Container Instances
+
+Azure offers two deployment paths for Pathway:
+
+<CardGroup cols={2}>
+  <Card title="Azure Marketplace (recommended)" icon="store">
+    The [Pathway BYOL listing](https://azuremarketplace.microsoft.com/en-us/marketplace/apps/navalgo1695057418511.pathway-byol) deploys a Kubernetes-backed environment through a four-step wizard. No scripting required.
+  </Card>
+  <Card title="Azure Container Instances (manual)" icon="terminal">
+    Use the Azure Python SDK (`azure-mgmt-containerinstance`) for full control, or when the Marketplace listing is not available in your subscription.
+  </Card>
+</CardGroup>
+
+### Azure Marketplace wizard
+
+1. Click **Get It Now** on the listing page.
+2. **Basics** — select subscription and resource group.
+3. **Cluster Details** — name your AKS cluster and choose the latest Kubernetes version.
+4. **Application Details** — enter your Pathway license key, set `PATHWAY_SPAWN_ARGS` to point at your repository, and add any extra environment variables.
+5. **Review + Create** — confirm and click **Create**.
+
+Deployment takes 5–10 minutes. The container restarts automatically if it exits, which works well with `streaming` input mode.
+
+### Manual ACI deployment
+
+```python
+from azure.mgmt.containerinstance import ContainerInstanceManagementClient
+from azure.mgmt.containerinstance.models import (
+    Container, ContainerGroup, ContainerGroupRestartPolicy,
+    EnvironmentVariable, IpAddress, OperatingSystemTypes,
+    Port, ResourceRequests, ResourceRequirements, ContainerPort,
+    ImageRegistryCredential,
+)
+
+container = Container(
+    name="pathway-container",
+    image="pathwaycom/pathway:latest",
+    resources=ResourceRequirements(
+        requests=ResourceRequests(cpu=2, memory_in_gb=4)
+    ),
+    ports=[ContainerPort(port=8000)],
+    environment_variables=[
+        EnvironmentVariable(name="PATHWAY_LICENSE_KEY", value="YOUR-KEY"),
+        EnvironmentVariable(
+            name="PATHWAY_SPAWN_ARGS",
+            value="--repository-url https://github.com/your-org/your-repo python main.py",
+        ),
+    ],
+)
+
+container_group = ContainerGroup(
+    location="eastus",
+    containers=[container],
+    os_type=OperatingSystemTypes.linux,
+    ip_address=IpAddress(ports=[Port(protocol="TCP", port=8000)], type="Public"),
+    restart_policy=ContainerGroupRestartPolicy.on_failure,
+    image_registry_credentials=[
+        ImageRegistryCredential(
+            server="index.docker.io",
+            username="YOUR_DOCKERHUB_USER",
+            password="YOUR_DOCKERHUB_TOKEN",
+        )
+    ],
+)
+```
+
+---
+
+## Render
+
+[Render](https://render.com/) deploys web services directly from a GitHub repository that contains a `Dockerfile`. It is a good choice for Pathway HTTP services (e.g., RAG chatbots, REST APIs).
+
+Requirements for a Render deployment:
+
+- A `Dockerfile` at the repository root.
+- Your pipeline must bind to `0.0.0.0` on port `10000` (Render's default external port).
+- Ports `18012`, `18013`, and `19099` are reserved by Render and cannot be used.
+
+<Steps>
+  <Step title="Create a web service">
+    In your Render dashboard, click **New Web Service** and select **Build and deploy from a Git repository**.
+  </Step>
+  <Step title="Point to your repository">
+    Paste the URL of your public repository, or connect your GitHub account to deploy from a private one.
+  </Step>
+  <Step title="Configure resources and environment">
+    Select an instance type (the free tier works for testing), choose a region, and add environment variables such as `OPENAI_API_KEY` or `PATHWAY_LICENSE_KEY`.
+  </Step>
+  <Step title="Deploy">
+    Click **Create Web Service**. Render builds the Docker image and deploys it. Once live, the dashboard shows a **Your service is live** status and provides the public URL.
+  </Step>
+</Steps>
+
+---
+
+## Kubernetes and distributed deployment
+
+A single-process Pathway pipeline can run in any Kubernetes cluster as a standard `Deployment` or `StatefulSet`. Configure persistence (see [Persistence guide](/deployment/persistence)) to store checkpoints in S3 or another cloud object store so the pipeline survives pod restarts.
+
+For **multi-node distributed deployment** — where Pathway partitions the dataflow graph across several workers — Pathway requires a `StatefulSet` with all pods present before work begins. This mode is part of Pathway Enterprise:
+
+<Note>
+  Distributed multi-server deployment for production use is covered by the Pathway Enterprise offering. Enterprise support includes integration into existing Helm charts, K8s tooling, and production SLAs. [Contact Pathway for enterprise licensing](https://pathway.com/pricing).
+</Note>
+
+To run multiple threads or processes within a single pod, use `pathway spawn` in your container `CMD`:
+
+```dockerfile
+# 4 threads in a single container / pod
+CMD ["pathway", "spawn", "--threads", "4", "python", "./main.py"]
+```
+
+For multi-node setups, the `pathway spawn` CLI accepts `--processes N` to fan out across N worker processes, and the Pathway engine handles inter-process communication automatically when `--repository-url` or a stateful-set topology is configured by the enterprise tooling.

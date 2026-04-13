@@ -1,0 +1,267 @@
+---
+title: "Streaming and static modes in Pathway"
+description: "Pathway pipelines run in continuous streaming mode on live sources and in static mode for batch jobs or testing — the same code works in both modes."
+---
+
+Pathway is a unified batch and stream processing framework. The pipeline definition — schemas, transformations, joins, aggregations, output connectors — is written once and runs identically in two modes. In **streaming mode** connectors watch external systems continuously and the engine propagates every change through the graph in real time. In **static mode** connectors read all available data in a single pass, the engine computes a final result, and the process exits. Switching between them requires changing a single parameter on the input connector, or replacing `pw.io.csv.read` with `pw.debug.table_from_pandas`.
+
+## Streaming mode
+
+In streaming mode, each input connector subscribes to its data source and emits updates as they arrive. The engine commits batches of updates at a configurable interval controlled by `autocommit_duration_ms`. After each commit, changed rows propagate through the computation graph and output connectors emit the resulting diffs.
+
+The process runs indefinitely — this is normal and expected. Pathway handles late-arriving and out-of-order data automatically.
+
+<Tabs>
+  <Tab title="CSV (folder watch)">
+    Passing `mode="streaming"` to `pw.io.csv.read` causes Pathway to watch the directory for file additions, modifications, and deletions. Each change triggers an incremental update.
+
+    ```python
+    import pathway as pw
+
+    class InputSchema(pw.Schema):
+        value: int
+
+    # Watch ./sum_input_data/ for new or modified CSV files
+    t = pw.io.csv.read(
+        "./sum_input_data/",
+        schema=InputSchema,
+        mode="streaming",
+        autocommit_duration_ms=1000,  # commit every 1 second
+    )
+
+    result = t.reduce(pw.reducers.sum(t.value))
+    pw.io.csv.write(result, "output.csv")
+
+    pw.run()  # runs until the process is killed
+    ```
+  </Tab>
+  <Tab title="Kafka">
+    The Kafka connector always operates in streaming mode by default. It continuously polls the topic and commits batches according to `autocommit_duration_ms`.
+
+    ```python
+    import pathway as pw
+
+    class OrderSchema(pw.Schema):
+        order_id: str
+        amount: float
+
+    t = pw.io.kafka.read(
+        rdkafka_settings={
+            "bootstrap.servers": "kafka:9092",
+            "group.id": "pw-consumer",
+            "session.timeout.ms": "6000",
+        },
+        topic="orders",
+        schema=OrderSchema,
+        format="json",
+        autocommit_duration_ms=1500,
+    )
+
+    result = t.reduce(pw.reducers.sum(t.amount))
+    pw.io.kafka.write(
+        result,
+        rdkafka_settings={"bootstrap.servers": "kafka:9092"},
+        topic="order-totals",
+        format="json",
+    )
+
+    pw.run()
+    ```
+  </Tab>
+  <Tab title="HTTP REST endpoint">
+    `pw.io.http.rest_connector` exposes an HTTP endpoint. Incoming requests become rows; the engine processes them and writes responses back through the `response_writer`.
+
+    ```python
+    import pathway as pw
+
+    class QuerySchema(pw.Schema):
+        query: str
+
+    webserver = pw.io.http.PathwayWebserver(host="0.0.0.0", port=8080)
+
+    queries, response_writer = pw.io.http.rest_connector(
+        webserver=webserver,
+        schema=QuerySchema,
+        autocommit_duration_ms=50,
+        delete_completed_queries=True,
+    )
+
+    # Process queries and respond
+    responses = queries.select(
+        result=pw.apply(lambda q: q.upper(), pw.this.query)
+    )
+    response_writer(responses)
+
+    pw.run()
+    ```
+  </Tab>
+</Tabs>
+
+### The `autocommit_duration_ms` parameter
+
+`autocommit_duration_ms` controls how often the engine groups incoming records into a commit and pushes them through the computation graph. A lower value reduces end-to-end latency but increases CPU overhead from more frequent graph traversals. A higher value improves throughput at the cost of latency.
+
+The default is `1500` ms for most connectors (`500` ms for HTTP streaming, `10000` ms for `pw.io.http.read`). Set it to `None` to commit only when the source signals a natural boundary (for example, end of a Kafka batch).
+
+```python
+# Low latency: commit every 100 ms
+table = pw.io.csv.read("./data/", schema=MySchema, autocommit_duration_ms=100)
+
+# High throughput: commit every 5 seconds
+table = pw.io.csv.read("./data/", schema=MySchema, autocommit_duration_ms=5000)
+```
+
+## Static mode
+
+In static mode Pathway reads all available data once, computes the final result, and exits. There is no continuous loop, and `pw.debug.compute_and_print` can be used instead of an output connector to print a table directly to stdout.
+
+<Tabs>
+  <Tab title="CSV (static)">
+    Setting `mode="static"` on any file-based connector switches to a one-shot read.
+
+    ```python
+    import pathway as pw
+
+    class InputSchema(pw.Schema):
+        value: int
+
+    t = pw.io.csv.read(
+        "./sum_input_data/",
+        schema=InputSchema,
+        mode="static",
+    )
+
+    result = t.reduce(pw.reducers.sum(t.value))
+    pw.io.csv.write(result, "output.csv")
+
+    pw.run()  # runs once and exits
+    ```
+  </Tab>
+  <Tab title="Pandas / in-memory">
+    `pw.debug.table_from_pandas` and `pw.debug.table_from_markdown` create static tables from in-memory data — no files or external systems needed.
+
+    ```python
+    import pathway as pw
+    import pandas as pd
+
+    df = pd.DataFrame({"value": [10, 20, 30, 40]})
+    t = pw.debug.table_from_pandas(df)
+
+    result = t.reduce(pw.reducers.sum(t.value))
+    pw.debug.compute_and_print(result)
+    # Prints: 100
+    ```
+
+    `table_from_markdown` is convenient for small inline fixtures:
+
+    ```python
+    import pathway as pw
+
+    t = pw.debug.table_from_markdown("""
+        | name   | age
+     1  | Alice  | 15
+     2  | Bob    | 32
+     3  | Carole | 28
+    """)
+
+    pw.debug.compute_and_print(t)
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  Static mode is the recommended approach for unit tests and local development. Use `pw.debug.table_from_pandas` or `pw.debug.table_from_markdown` to create tables from fixture data, run the full computation graph, and assert on results — all without any external infrastructure. Switch to streaming connectors only when deploying to production.
+</Note>
+
+## Switching from static to streaming
+
+Because the pipeline definition is identical in both modes, the transition is mechanical: replace the static connector with a streaming one. The transformation logic, joins, aggregations, and output connectors are unchanged.
+
+<Steps>
+  <Step title="Write and validate on static data">
+    Build the pipeline against local fixture data. Static mode gives fast iteration cycles and deterministic output.
+
+    ```python
+    import pathway as pw
+
+    class InputSchema(pw.Schema):
+        value: int
+
+    # Static: read once, verify the logic
+    t = pw.io.csv.read("./data/", schema=InputSchema, mode="static")
+    result = t.reduce(pw.reducers.sum(t.value))
+    pw.debug.compute_and_print(result)
+    ```
+  </Step>
+  <Step title="Change the connector mode">
+    Set `mode="streaming"` and optionally tune `autocommit_duration_ms`. Everything else stays the same.
+
+    ```python
+    import pathway as pw
+
+    class InputSchema(pw.Schema):
+        value: int
+
+    # Streaming: watch for new files
+    t = pw.io.csv.read(
+        "./data/",
+        schema=InputSchema,
+        mode="streaming",
+        autocommit_duration_ms=1000,
+    )
+
+    result = t.reduce(pw.reducers.sum(t.value))
+    pw.io.csv.write(result, "output.csv")
+    pw.run()
+    ```
+  </Step>
+  <Step title="Replace with a production connector (optional)">
+    For production workloads, replace the file-based connector with Kafka, PostgreSQL WAL, or another streaming source. The schema and transformation code remain identical.
+
+    ```python
+    import pathway as pw
+
+    class InputSchema(pw.Schema):
+        value: int
+
+    # Production: read from Kafka
+    t = pw.io.kafka.read(
+        rdkafka_settings={
+            "bootstrap.servers": "kafka:9092",
+            "group.id": "pw-sum",
+        },
+        topic="values",
+        schema=InputSchema,
+        format="json",
+    )
+
+    result = t.reduce(pw.reducers.sum(t.value))
+    pw.io.kafka.write(
+        result,
+        rdkafka_settings={"bootstrap.servers": "kafka:9092"},
+        topic="sum-output",
+        format="json",
+    )
+    pw.run()
+    ```
+  </Step>
+</Steps>
+
+## Mode compatibility
+
+Static and streaming connectors cannot be mixed in the same pipeline. Attempting to combine them causes undefined behavior: `pw.debug.compute_and_print` waits for the entire table to be ingested before printing, which never happens in streaming mode because data arrives continuously.
+
+<Warning>
+  Do not call `pw.debug.compute_and_print` inside a pipeline that uses streaming connectors. Use a proper output connector (`pw.io.csv.write`, `pw.io.kafka.write`, etc.) to observe streaming results.
+</Warning>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Connectors overview" icon="plug" href="/connecting/connectors-overview">
+    Explore all built-in input and output connectors.
+  </Card>
+  <Card title="Schemas and types" icon="list-check" href="/connecting/schema-and-types">
+    Learn how to define and use schemas with Pathway's type system.
+  </Card>
+</CardGroup>

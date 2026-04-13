@@ -1,0 +1,235 @@
+---
+title: "User-defined functions (UDFs) in Pathway"
+description: "Write custom Python logic for Pathway with @pw.udf, pw.apply, and AsyncTransformer. Covers sync and async UDFs, caching, batch execution, and retry strategies."
+---
+
+Pathway's built-in expressions cover most row-level operations, but they cannot cover everything. When you need arbitrary Python logic — calling a machine learning model, querying an external service, or applying a third-party library — you can wrap it in a user-defined function (UDF). A UDF behaves exactly like a native Pathway expression: it is applied to every row, participates in the incremental dataflow graph, and supports all the same type annotations.
+
+## Simple UDFs with `@pw.udf`
+
+Decorate any Python function with `@pw.udf` to make it usable as a Pathway column expression. Type-annotate the return value so Pathway can infer the output column type:
+
+```python
+import pathway as pw
+
+
+@pw.udf
+def inc(x: int) -> int:
+    return x + 1
+
+
+table = pw.debug.table_from_markdown("""
+    value
+      1
+      2
+     13
+""")
+
+result = table.with_columns(value_inc=inc(table.value))
+pw.debug.compute_and_print(result)
+```
+
+The return type annotation sets the type of the output column. If you omit it, Pathway falls back to `Any`, which prevents many downstream type-checked operations.
+
+You can also set the return type in the decorator instead of on the function signature:
+
+```python
+@pw.udf(return_type=int)
+def inc_v2(x: int):
+    return x + 1
+```
+
+## `pw.apply` and `pw.apply_with_type`
+
+For one-off transformations where defining a named function is unnecessary, use `pw.apply` or `pw.apply_with_type` inside a `select` or `with_columns` call:
+
+```python
+# pw.apply — return type is Any
+result = table.with_columns(
+    length=pw.apply(len, pw.this.name)
+)
+
+# pw.apply_with_type — explicit return type
+result = table.with_columns(
+    value_inc=pw.apply_with_type(lambda x: x + 1, int, table.value)
+)
+```
+
+`pw.apply_with_type` is equivalent to writing a `@pw.udf(return_type=...)` function inline.
+
+## Calling library functions
+
+Any Python callable can be passed to `pw.apply_with_type` or wrapped in `@pw.udf`, including methods from external libraries:
+
+```python
+import pandas as pd
+
+# Use a pandas Timestamp property as a UDF
+@pw.udf
+def is_leap_year(date_time: pd.Timestamp) -> bool:
+    return date_time.is_leap_year
+
+table = pw.debug.table_from_markdown("""
+    date_str
+    2023-01-01T12:00:00
+    2024-01-01T12:00:00
+""").select(date_time=pw.this.date_str.dt.strptime("%Y-%m-%dT%H:%M:%S"))
+
+result = table.with_columns(leap_year=is_leap_year(pw.this.date_time))
+pw.debug.compute_and_print(result)
+```
+
+## Propagating `None` values
+
+By default, Pathway passes all rows to a UDF, including rows with `None` values. Set `propagate_none=True` to return `None` automatically whenever any argument is `None`:
+
+```python
+@pw.udf(propagate_none=True)
+def mul(a: int, b: int) -> int:
+    return a * b
+```
+
+Without `propagate_none=True`, calling `mul` on a row where `a` or `b` is `None` would raise a `TypeError` at runtime.
+
+## Determinism
+
+Pathway assumes UDFs are non-deterministic by default, so it memoizes results to produce consistent output on row deletion (which requires re-emitting the same value that was originally inserted). If your function is deterministic — the same inputs always produce the same output — set `deterministic=True`. This skips memoization, reduces memory use, and often speeds up execution:
+
+```python
+@pw.udf(deterministic=True)
+def add(a: int, b: int) -> int:
+    return a + b
+```
+
+<Warning>
+  Some floating-point operations that use multithreaded linear algebra under the hood can return slightly different results across runs and are therefore not deterministic. When in doubt, leave `deterministic=False`.
+</Warning>
+
+## Caching
+
+For expensive UDFs that are called with the same arguments repeatedly, enable caching with `cache_strategy`:
+
+<CodeGroup>
+
+```python in-memory cache
+@pw.udf(deterministic=True, cache_strategy=pw.udfs.InMemoryCache())
+def expensive_fn(x: int) -> int:
+    ...
+    return result
+```
+
+```python disk cache (persists across restarts)
+@pw.udf(deterministic=True, cache_strategy=pw.udfs.DiskCache())
+def expensive_fn(x: int) -> int:
+    ...
+    return result
+
+persistence_config = pw.persistence.Config(
+    pw.persistence.Backend.filesystem("./Cache"),
+    persistence_mode=pw.PersistenceMode.UDF_CACHING,
+)
+
+pw.run(persistence_config=persistence_config)
+```
+
+</CodeGroup>
+
+`InMemoryCache` stores results in memory — they are lost when the process restarts. `DiskCache` writes to persistent storage and survives restarts, but requires persistence to be configured. See [persistence](/deployment/persistence) for setup details.
+
+## Asynchronous UDFs
+
+For I/O-bound operations such as calling external REST APIs, use an async UDF. Pathway runs all UDF calls in a batch concurrently, then waits for the entire batch to complete before advancing to the next batch:
+
+```python
+import asyncio
+
+
+@pw.udf
+async def slow_lookup(x: float) -> float:
+    await asyncio.sleep(x)  # simulate I/O latency
+    return x + 1
+
+
+result = table.select(value=slow_lookup(pw.this.value))
+```
+
+For functions that are not native coroutines — such as blocking HTTP clients — use `executor=pw.udfs.async_executor()` to run them in a thread pool:
+
+```python
+import requests
+
+
+@pw.udf(executor=pw.udfs.async_executor())
+def find_capital(country: str) -> str:
+    response = requests.get(
+        f"https://restcountries.com/v3.1/name/{country}?fields=capital",
+        timeout=5,
+    )
+    response.raise_for_status()
+    return response.json()[0]["capital"][0]
+```
+
+### Controlling concurrency, timeout, and retries
+
+`pw.udfs.async_executor` accepts several parameters:
+
+```python
+@pw.udf(
+    executor=pw.udfs.async_executor(
+        capacity=16,        # max concurrent calls
+        timeout=10.0,       # seconds before a call is cancelled
+        retry_strategy=pw.udfs.ExponentialBackoffRetryStrategy(
+            max_retries=5,
+            backoff_factor=2.0,
+        ),
+    )
+)
+async def call_service(x: str) -> str:
+    ...
+```
+
+`FixedDelayRetryStrategy` is an alternative that waits a constant amount between retries. Both strategies add random jitter to avoid thundering herds. When `timeout` and `retry_strategy` are both set, all retry attempts must complete within `timeout`.
+
+## Batch UDFs
+
+When a UDF is faster when processing multiple rows at once — for example, batched model inference — use `max_batch_size`. Pathway groups up to `max_batch_size` rows into a single call. Each argument becomes a `list` and the return value must be a `list` of the same length:
+
+```python
+import numpy as np
+
+matrix = np.random.uniform(0, 1, (5, 5))
+
+
+@pw.udf(max_batch_size=1000)
+def mul_vec(vectors: list[np.ndarray]) -> list[np.ndarray]:
+    return np.matmul(vectors, matrix)
+
+
+result = table.with_columns(result=mul_vec(pw.this.data))
+```
+
+The output column type is inferred as the element type of the returned `list`. Batch UDFs are currently limited to synchronous functions.
+
+## `AsyncTransformer` for stateful async operations
+
+`pw.AsyncTransformer` is an alternative to `@pw.udf` for cases where you need stateful, fully asynchronous processing with non-blocking semantics. Unlike `@pw.udf`, `AsyncTransformer` does not wait for a batch to finish before processing the next one. This makes it suitable for long-running operations where you want maximum throughput.
+
+Define it by subclassing `pw.AsyncTransformer` and implementing `invoke`:
+
+```python
+class MyTransformer(pw.AsyncTransformer, output_schema=MyOutputSchema):
+    async def invoke(self, value: int) -> dict:
+        result = await some_async_operation(value)
+        return {"output": result}
+
+
+output_table = MyTransformer(input_table=my_table).result
+```
+
+<Note>
+  `AsyncTransformer` does not guarantee ordering of output rows relative to input rows and may produce results out of order. Use it when throughput matters more than strict ordering guarantees.
+</Note>
+
+## UDF side effects
+
+UDFs are applied per-row and may be called more than once for the same row (for example, once on insertion and once on deletion). Do not use UDFs to produce side effects such as writing to a database or sending notifications — Pathway does not guarantee exactly-once execution. Use [`pw.io.subscribe`](https://pathway.com/developers/api-docs/pathway-io#pathway.io.subscribe) for side effects instead.

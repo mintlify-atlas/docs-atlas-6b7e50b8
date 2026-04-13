@@ -1,0 +1,328 @@
+---
+title: "VectorStoreServer and DocumentStore API reference"
+description: "Reference for Pathway's VectorStoreServer, DocumentStore, BaseRAGQuestionAnswerer, and reranking utilities for building live RAG pipelines."
+---
+
+Pathway's vector store stack provides an in-process, continuously updated vector index with an HTTP REST interface. Unlike external vector databases, the index lives inside the Pathway dataflow — it is rebuilt incrementally as source documents change, with no polling delay. The stack consists of three layers:
+
+1. **`DocumentStore`** — core pipeline: parses documents, embeds them, and maintains a KNN index.
+2. **`VectorStoreServer`** — extends `DocumentStore` with a built-in HTTP server exposing `/v1/retrieve`, `/v1/statistics`, and `/v1/inputs`.
+3. **`BaseRAGQuestionAnswerer`** — adds LLM-based question answering on top of retrieval.
+
+---
+
+## VectorStoreServer
+
+`VectorStoreServer` builds a document indexing pipeline and starts an HTTP REST server for nearest-neighbor queries. It inherits from `DocumentStore` and uses a KNN index (`DefaultKnnFactory`) internally.
+
+```python
+import pathway as pw
+from pathway.xpacks.llm import embedders, parsers, splitters
+from pathway.xpacks.llm.vector_store import VectorStoreServer
+
+# Source documents — any Pathway table with a `data: bytes` column
+docs = pw.io.fs.read("./documents/", format="binary", with_metadata=True)
+
+# Build the server
+server = VectorStoreServer(
+    docs,
+    embedder=embedders.OpenAIEmbedder(model="text-embedding-3-small"),
+    parser=parsers.UnstructuredParser(chunking_mode="single"),
+    splitter=splitters.TokenCountSplitter(min_tokens=100, max_tokens=400),
+)
+
+# Start — blocks the process; use threaded=True for background execution
+server.run_server(host="0.0.0.0", port=8666, with_cache=True)
+```
+
+### Constructor parameters
+
+<ParamField path="*docs" type="pw.Table" required>
+  One or more Pathway tables produced by connectors. Each table must have a `data` column of type `bytes`. Optionally include a `_metadata` column (a JSON dict) for filter support.
+</ParamField>
+
+<ParamField path="embedder" type="pw.UDF" required>
+  Embedder UDF that maps a text string to a numpy array. See [Embedding models](/api/llm-embedders) for available options.
+</ParamField>
+
+<ParamField path="parser" type="Callable | pw.UDF">
+  Parser that converts raw bytes into `list[tuple[str, dict]]`. Defaults to `Utf8Parser` (UTF-8 decoding). See [Document parsers](/api/llm-parsers) for options.
+</ParamField>
+
+<ParamField path="splitter" type="Callable | pw.UDF">
+  Splitter that divides long text into chunks. Defaults to `NullSplitter` (no splitting). See [Text splitters](/api/llm-parsers) for options.
+</ParamField>
+
+<ParamField path="doc_post_processors" type="list[Callable]">
+  Optional list of `(text: str, metadata: dict) -> (str, dict)` callables applied after parsing and before embedding. Useful for cleaning text or enriching metadata.
+</ParamField>
+
+### run_server parameters
+
+<ParamField path="host" type="str" required>
+  Host address to bind the HTTP listener.
+</ParamField>
+
+<ParamField path="port" type="int" required>
+  Port to bind the HTTP listener.
+</ParamField>
+
+<ParamField path="threaded" type="bool" default="false">
+  When `True`, runs the server in a background thread and returns the `Thread` object. When `False`, blocks indefinitely.
+</ParamField>
+
+<ParamField path="with_cache" type="bool" default="true">
+  When `True`, embedding requests for identical content are cached to disk.
+</ParamField>
+
+<ParamField path="cache_backend" type="pw.persistence.Backend">
+  Cache storage backend. Defaults to `pw.persistence.Backend.filesystem("./Cache")`.
+</ParamField>
+
+### REST endpoints
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/v1/retrieve` | GET, POST | Similarity search. Returns top-k matching chunks. |
+| `/v1/statistics` | GET | Index statistics: document count, last-update time. |
+| `/v1/inputs` | GET | List of indexed documents with their metadata. |
+
+Query the retrieve endpoint:
+
+```bash
+curl -X POST http://localhost:8666/v1/retrieve \
+  -H "Content-Type: application/json" \
+  -d '{"query": "How does Pathway handle streaming?", "k": 5}'
+```
+
+---
+
+## DocumentStore
+
+`DocumentStore` is the base class for `VectorStoreServer`. Use it directly when you need a custom retriever factory (e.g., BM25, hybrid search) or want to skip the HTTP server.
+
+```python
+from pathway.xpacks.llm.document_store import DocumentStore
+from pathway.stdlib.indexing import DefaultKnnFactory
+
+store = DocumentStore(
+    docs,
+    retriever_factory=DefaultKnnFactory(embedder=my_embedder),
+    parser=my_parser,
+    splitter=my_splitter,
+)
+```
+
+### Constructor parameters
+
+<ParamField path="docs" type="pw.Table | Iterable[pw.Table]" required>
+  Source table(s) with a `data: bytes` column.
+</ParamField>
+
+<ParamField path="retriever_factory" type="AbstractRetrieverFactory" required>
+  Factory that builds the search index. `DefaultKnnFactory` builds a KNN vector index.
+</ParamField>
+
+<ParamField path="parser" type="Callable | pw.UDF">
+  Parser UDF. Defaults to `Utf8Parser`.
+</ParamField>
+
+<ParamField path="splitter" type="Callable | pw.UDF">
+  Splitter UDF. Defaults to `NullSplitter`.
+</ParamField>
+
+<ParamField path="doc_post_processors" type="list[Callable]">
+  Post-processing callables applied after parsing.
+</ParamField>
+
+### LangChain integration
+
+```python
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+store = DocumentStore.from_langchain_components(
+    docs,
+    retriever_factory=DefaultKnnFactory(embedder=my_embedder),
+    splitter=RecursiveCharacterTextSplitter(chunk_size=500),
+)
+```
+
+---
+
+## BaseRAGQuestionAnswerer
+
+`BaseRAGQuestionAnswerer` wraps a `DocumentStore` (or `VectorStoreServer`) with an LLM to answer questions end-to-end. It exposes REST endpoints for question answering, retrieval, summarization, and document listing.
+
+```python
+import pathway as pw
+from pathway.xpacks.llm import embedders, llms, parsers, splitters
+from pathway.xpacks.llm.vector_store import VectorStoreServer
+from pathway.xpacks.llm.question_answering import BaseRAGQuestionAnswerer
+from pathway.xpacks.llm.servers import QASummaryRestServer
+
+# Build the vector store
+docs = pw.io.fs.read("./docs/", format="binary", with_metadata=True)
+indexer = VectorStoreServer(
+    docs,
+    embedder=embedders.OpenAIEmbedder(model="text-embedding-3-small"),
+    parser=parsers.UnstructuredParser(),
+    splitter=splitters.TokenCountSplitter(max_tokens=400),
+)
+
+# Wrap with a question answerer
+chat = llms.OpenAIChat(model="gpt-4o-mini")
+rag = BaseRAGQuestionAnswerer(
+    llm=chat,
+    indexer=indexer,
+    search_topk=6,
+)
+
+# Serve via REST
+server = QASummaryRestServer(host="0.0.0.0", port=8080, rag=rag)
+server.run()
+```
+
+### Constructor parameters
+
+<ParamField path="llm" type="BaseChat" required>
+  Chat LLM used to generate answers. See [LLM chat wrappers](/api/llm-llms) for available options.
+</ParamField>
+
+<ParamField path="indexer" type="DocumentStore | VectorStoreServer" required>
+  The document index to retrieve context from.
+</ParamField>
+
+<ParamField path="reranker" type="Callable | None" default="None">
+  Optional reranker applied to retrieved documents before passing them to the LLM. When `None`, no reranking is performed.
+</ParamField>
+
+<ParamField path="default_llm_name" type="str">
+  Default model name sent in queries. Falls back to the model set on the LLM instance.
+</ParamField>
+
+<ParamField path="prompt_template" type="str | Callable | pw.UDF">
+  RAG prompt template. Must contain `{context}` and `{query}` placeholders if a string. Defaults to `prompts.prompt_qa`.
+</ParamField>
+
+<ParamField path="search_topk" type="int" default="6">
+  Number of chunks to retrieve from the index for each query.
+</ParamField>
+
+<ParamField path="rerank_topk" type="int">
+  Number of top-scoring documents to retain after reranking. Ignored when `reranker=None`.
+</ParamField>
+
+---
+
+## Rerankers
+
+Rerankers score retrieved documents against a query to improve retrieval precision. Pathway provides several rerankers in `pathway.xpacks.llm.rerankers`.
+
+### rerank_topk_filter
+
+A simple UDF that sorts a list of documents by pre-computed scores and keeps the top k.
+
+```python
+from pathway.xpacks.llm import rerankers
+
+# docs_col: list of document dicts
+# scores_col: list of float scores
+filtered = table.select(
+    result=rerankers.rerank_topk_filter(
+        pw.this.docs, pw.this.scores, k=3
+    )
+)
+```
+
+<ParamField path="docs" type="list[Doc]" required>
+  Column containing lists of document dicts to filter.
+</ParamField>
+
+<ParamField path="scores" type="list[float]" required>
+  Column containing lists of scores corresponding to each document.
+</ParamField>
+
+<ParamField path="k" type="int" default="5">
+  Number of documents to retain after sorting by score descending.
+</ParamField>
+
+Returns `tuple[list[Doc], list[float]]` — the top-k documents and their scores.
+
+### LLMReranker
+
+Uses an LLM to score each document against a query on a 1–5 scale.
+
+```python
+from pathway.xpacks.llm import rerankers, llms
+
+chat = llms.OpenAIChat(model="gpt-4o-mini")
+reranker = rerankers.LLMReranker(chat)
+
+scored = table.select(
+    score=reranker(pw.this.doc_text, pw.this.query)
+)
+```
+
+### CrossEncoderReranker
+
+Uses a cross-encoder model from `sentence_transformers` to score document–query pairs.
+
+```python
+from pathway.xpacks.llm import rerankers
+
+reranker = rerankers.CrossEncoderReranker(
+    model_name="cross-encoder/ms-marco-TinyBERT-L-2-v2"
+)
+
+scored = table.select(
+    score=reranker(pw.this.doc_text, pw.this.query)
+)
+```
+
+Requires `pip install pathway[xpack-llm-local]`.
+
+---
+
+## Minimal complete example
+
+```python
+import pathway as pw
+from pathway.xpacks.llm import embedders, parsers, splitters
+from pathway.xpacks.llm.vector_store import VectorStoreServer
+
+# 1. Source: watch a local folder for PDF and text files
+docs = pw.io.fs.read(
+    "./knowledge-base/",
+    format="binary",
+    with_metadata=True,
+    mode="streaming",
+)
+
+# 2. Build the server: embed with OpenAI, parse with Unstructured, split into 400-token chunks
+server = VectorStoreServer(
+    docs,
+    embedder=embedders.OpenAIEmbedder(model="text-embedding-3-small"),
+    parser=parsers.UnstructuredParser(chunking_mode="single"),
+    splitter=splitters.TokenCountSplitter(min_tokens=50, max_tokens=400),
+)
+
+# 3. Run — the index is updated automatically as files are added or changed
+server.run_server(
+    host="0.0.0.0",
+    port=8666,
+    threaded=False,
+    with_cache=True,
+)
+```
+
+Query the running server:
+
+```python
+from pathway.xpacks.llm.vector_store import VectorStoreClient
+
+client = VectorStoreClient(host="localhost", port=8666)
+results = client.query("What is incremental computation?", k=5)
+for doc in results:
+    print(doc["text"][:200])
+    print(doc["metadata"])
+```
